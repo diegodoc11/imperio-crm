@@ -4,7 +4,7 @@
 //  usan el Worker (index.ts), la Torre (torre.ts) y los avisos (avisos.ts).
 // ============================================================
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
 
 export interface Env {
   DB: D1Database;
@@ -38,13 +38,30 @@ export const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 // ---------- El embudo ----------
-export const ESTADOS_VALIDOS = ["nuevo", "curioso", "tibio", "caliente", "calificado", "agendo", "comprador", "baja"];
+export const ESTADOS_VALIDOS = [
+  "nuevo", "curioso", "tibio", "caliente", "calificado", "agendo", "comprador", "baja",
+  // Resultado de la llamada (v1.2): los marcas tú en la ficha después de hablar con la persona.
+  "seguimiento", "no_calificado", "no_asistio",
+];
+// Lo que puedes marcar como resultado de una llamada (botones de la ficha).
+export const ESTADOS_DE_LLAMADA = ["comprador", "seguimiento", "no_calificado", "no_asistio"];
 
 // Orden del embudo: un formulario solo puede SUBIR a un lead, nunca bajarlo
 // (si ya era comprador y vuelve a llenar el formulario, sigue siendo comprador).
 export const RANGO: Record<string, number> = {
   nuevo: 0, curioso: 1, tibio: 2, caliente: 3, calificado: 4, agendo: 5, comprador: 6,
 };
+// (seguimiento / no_calificado / no_asistio no están en el ranking a propósito: si esa persona
+//  vuelve a llenar tu formulario, el formulario manda y la ves otra vez en el embudo).
+
+// Primer nombre con mayúscula inicial: la gente escribe "JHON YAURI" o "angel".
+export function primerNombre(n: string | null | undefined): string {
+  const p = (n || "").trim().split(/\s+/)[0] || "";
+  if (p && (p === p.toUpperCase() || p === p.toLowerCase())) {
+    return p.toLowerCase().replace(/(^|[-'])(\p{L})/gu, (_, sep: string, ch: string) => sep + ch.toUpperCase());
+  }
+  return p;
+}
 
 // ---------- WhatsApp: siempre con indicativo de país ----------
 // La gente escribe su WhatsApp sin indicativo aunque se lo pidas (3001234567).

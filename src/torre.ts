@@ -8,6 +8,8 @@
 //  - GET  /torre/api/lead/:id         : ficha completa (datos + conversación + eventos)
 //  - POST /torre/api/lead/:id/estado  : cambiar la temperatura del lead
 //  - POST /torre/api/lead/:id/notas   : guardar tus notas del lead
+//  - POST /torre/api/lead/:id/resultado : resultado de la llamada (compró / seguimiento / no calificado / no asistió) + nota
+//  - POST /torre/api/lead/:id/nota    : agregar texto a la nota de ese resultado (sin reiniciar nada)
 //  - POST /torre/api/lead/nuevo       : agregar un lead a mano
 //  - POST /torre/api/lead/:id/aviso   : mandarte a tu correo la ficha del lead (prueba tus avisos)
 //
@@ -18,7 +20,7 @@
 
 import {
   json, texto, escapeHtml, upsertLead, getLeadContext, normalizarTelefono, paisTelefono, zonaHoraria,
-  ultimasRespuestas, ultimaCita, citaLegible, colorValido, canal, haciaBlanco, haciaNegro, ESTADOS_VALIDOS, type Env,
+  ultimasRespuestas, ultimaCita, citaLegible, colorValido, canal, haciaBlanco, haciaNegro, ESTADOS_VALIDOS, ESTADOS_DE_LLAMADA, type Env,
 } from "./crm";
 import { enviarAviso, avisosConfigurados } from "./avisos";
 
@@ -76,6 +78,10 @@ export async function handleTorre(request: Request, env: Env, pathname: string):
   if (m && request.method === "POST") return torreGuardarNotas(request, env, Number(m[1]));
   m = pathname.match(/^\/torre\/api\/lead\/(\d+)\/aviso$/);
   if (m && request.method === "POST") return torreAviso(env, Number(m[1]), url.origin + "/torre");
+  m = pathname.match(/^\/torre\/api\/lead\/(\d+)\/resultado$/);
+  if (m && request.method === "POST") return torreResultado(request, env, Number(m[1]));
+  m = pathname.match(/^\/torre\/api\/lead\/(\d+)\/nota$/);
+  if (m && request.method === "POST") return torreNota(request, env, Number(m[1]));
 
   return json({ ok: false, error: "not_found" }, 404);
 }
@@ -234,6 +240,47 @@ async function torreCambiarEstado(request: Request, env: Env, id: number): Promi
   return json({ ok: true });
 }
 
+// ---------- /torre/api/lead/:id/resultado : qué pasó en la llamada ----------
+// Cambia el estado y guarda tu nota en la historia (evento `resultado_llamada`). Esa nota es
+// la guía del seguimiento: qué objetó, qué le gustó, qué quedó pendiente y las fechas que dijo.
+async function torreResultado(request: Request, env: Env, id: number): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const resultado = typeof body.resultado === "string" ? body.resultado.trim() : "";
+  if (!ESTADOS_DE_LLAMADA.includes(resultado)) return json({ ok: false, mensaje: "Resultado no válido." }, 400);
+  const nota = texto(body.nota, 6000) ?? "";
+  const r = await env.DB.prepare("UPDATE leads SET status = ?, last_seen = datetime('now') WHERE id = ?").bind(resultado, id).run();
+  if (!r.meta.changes) return json({ ok: false, error: "not_found" }, 404);
+  await env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, 'resultado_llamada', ?)")
+    .bind(id, JSON.stringify({ resultado, nota }))
+    .run();
+  const mensaje = resultado === "seguimiento"
+    ? (nota ? "Guardado. Abajo tienes el plan de seguimiento con las fechas de cada toque." : "Guardado. Escribe una nota con lo que pasó: es la guía de tu seguimiento.")
+    : "Guardado.";
+  return json({ ok: true, mensaje });
+}
+
+// ---------- /torre/api/lead/:id/nota : agregar a la nota del resultado ----------
+// Se te quedó algo por fuera (lo que le mostraste, una objeción, un argumento): se pega a la
+// última nota con la fecha. No crea un resultado nuevo ni mueve las fechas del seguimiento.
+async function torreNota(request: Request, env: Env, id: number): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const agregado = texto(body.texto, 6000);
+  if (!agregado) return json({ ok: false, mensaje: "Escribe lo que quieres agregar." }, 400);
+  const ult = await env.DB.prepare(
+    "SELECT id, payload FROM events WHERE lead_id = ? AND type = 'resultado_llamada' ORDER BY id DESC LIMIT 1"
+  ).bind(id).first<{ id: number; payload: string | null }>();
+  if (!ult) return json({ ok: false, mensaje: "Primero marca el resultado de la llamada; después puedes agregar." }, 400);
+  let p: { resultado?: string; nota?: string } = {};
+  try { p = JSON.parse(ult.payload || "{}") as { resultado?: string; nota?: string }; } catch { /* vacío */ }
+  const fecha = new Intl.DateTimeFormat("es", { day: "numeric", month: "long", timeZone: zonaHoraria(env) }).format(new Date());
+  const nota = ((p.nota || "").trim() + `\n\n[Agregado el ${fecha}] ${agregado}`).trim().slice(0, 12000);
+  await env.DB.prepare("UPDATE events SET payload = ? WHERE id = ?").bind(JSON.stringify({ ...p, nota }), ult.id).run();
+  await env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, 'nota_agregada', ?)")
+    .bind(id, JSON.stringify({ texto: agregado.slice(0, 500) }))
+    .run();
+  return json({ ok: true, mensaje: "Agregado a la nota." });
+}
+
 // ---------- /torre/api/lead/:id/notas ----------
 async function torreGuardarNotas(request: Request, env: Env, id: number): Promise<Response> {
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
@@ -353,6 +400,37 @@ function torreHtml(env: Env): string {
   .st-agendo{color:#93d6c9;background:rgba(114,198,184,0.12);border-color:rgba(114,198,184,0.36);}
   .st-comprador{color:#9fd8ab;background:rgba(127,196,143,0.13);border-color:rgba(127,196,143,0.4);}
   .st-baja{color:#9a988f;background:rgba(143,141,136,0.10);border-color:rgba(143,141,136,0.3);}
+  .st-seguimiento{color:#f0b3d6;background:rgba(224,140,190,0.12);border-color:rgba(224,140,190,0.36);}
+  .st-no_calificado{color:#f2a3a3;background:rgba(232,110,110,0.12);border-color:rgba(232,110,110,0.38);}
+  .st-no_asistio{color:#c9bfa8;background:rgba(190,178,150,0.10);border-color:rgba(190,178,150,0.32);}
+  /* ---------- resultado de la llamada + seguimiento (v1.2) ---------- */
+  .resultados{display:grid;grid-template-columns:1fr 1fr;gap:8px;}
+  .res{padding:11px 10px;border-radius:11px;border:1px solid var(--line);background:rgba(255,255,255,0.03);color:var(--ink2);font-family:'Archivo',sans-serif;font-size:13.5px;font-weight:600;cursor:pointer;text-align:center;}
+  .res:hover{border-color:rgba(var(--gold-rgb),0.5);color:var(--ink);}
+  .res.activo{border-color:var(--gold);background:var(--gold-soft);color:var(--ink);}
+  .res-actual{font-size:12.5px;color:var(--ink2);margin:0 0 10px;line-height:1.5;}
+  .res-actual .nota{display:block;color:var(--muted);margin-top:3px;white-space:pre-wrap;}
+  .res-form{background:rgba(var(--gold-rgb),0.05);border:1px solid rgba(var(--gold-rgb),0.25);border-radius:12px;padding:14px;margin:8px 0;}
+  .campo{display:block;font-size:12px;color:var(--muted);margin:0 0 9px;}
+  .campo textarea{display:block;width:100%;margin-top:4px;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:#0d0d10;color:var(--ink);font-family:'Archivo',sans-serif;font-size:14px;outline:none;min-height:70px;resize:vertical;}
+  .campo textarea:focus{border-color:rgba(var(--gold-rgb),0.6);}
+  .btn.full{width:100%;}
+  .mail-msg.err{color:#e6a99a;}
+  .plan{margin:6px 0 0;padding:0;list-style:none;}
+  .plan li{display:flex;gap:10px;align-items:baseline;padding:7px 0;border-bottom:1px solid rgba(255,255,255,0.05);font-size:12.5px;color:var(--ink2);line-height:1.45;}
+  .plan li .d{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--muted);white-space:nowrap;min-width:98px;}
+  .plan li.paso{opacity:0.55;}
+  .plan li.hoy .d{color:var(--gold);}
+  .plan li b{color:var(--ink);}
+  /* Historia: al final de la ficha y cerrada por defecto (se abre con el botón) */
+  .eventos{margin-top:22px;border-top:1px solid rgba(255,255,255,0.07);padding-top:6px;}
+  .eventos summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;}
+  .eventos summary::-webkit-details-marker{display:none;}
+  .eventos summary .sec{margin:10px 0;}
+  .eventos summary .abrir,.eventos summary .cerrar{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--ink2);border:1px solid rgba(255,255,255,0.14);border-radius:999px;padding:4px 10px;}
+  .eventos summary .cerrar{display:none;}
+  .eventos[open] summary .abrir{display:none;}
+  .eventos[open] summary .cerrar{display:inline;}
   .ch{display:inline-block;padding:2px 7px 3px;border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:0.08em;color:var(--muted);border:1px solid var(--line);text-transform:uppercase;}
   /* ---------- filtros + tabla ---------- */
   .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;}
@@ -514,6 +592,7 @@ function torreHtml(env: Env): string {
         <option value="tibio">Tibio</option><option value="caliente">Caliente</option>
         <option value="calificado">Calificado</option><option value="agendo">Agendó</option>
         <option value="comprador">Comprador</option><option value="baja">Baja</option>
+        <option value="seguimiento">Seguimiento</option><option value="no_calificado">No calificado</option><option value="no_asistio">No asistió</option>
       </select>
       <select id="fCanal">
         <option value="">Canal: todos</option>
@@ -569,8 +648,24 @@ function torreHtml(env: Env): string {
   var TZ = '${tz}';
   var BRAND = '${color}';
   var NEGOCIO = ${negocioJs};
-  var ESTADOS = ['nuevo','curioso','tibio','caliente','calificado','agendo','comprador','baja'];
-  var NOMBRES = {nuevo:'Nuevo',curioso:'Curioso',tibio:'Tibio',caliente:'Caliente',calificado:'Calificado',agendo:'Agendó',comprador:'Comprador',baja:'Baja'};
+  var ESTADOS = ['nuevo','curioso','tibio','caliente','calificado','agendo','seguimiento','comprador','no_calificado','no_asistio','baja'];
+  var NOMBRES = {nuevo:'Nuevo',curioso:'Curioso',tibio:'Tibio',caliente:'Caliente',calificado:'Calificado',agendo:'Agendó',seguimiento:'Seguimiento',comprador:'Comprador',no_calificado:'No calificado',no_asistio:'No asistió',baja:'Baja'};
+  var RESULTADOS = [
+    { v: 'comprador', t: '✅ Compró' },
+    { v: 'seguimiento', t: '⏳ Seguimiento' },
+    { v: 'no_calificado', t: '❌ No calificado' },
+    { v: 'no_asistio', t: '🚫 No asistió' }
+  ];
+  /* Plan de seguimiento sugerido después de la llamada: 6 toques en 14 días, cada uno con un propósito.
+     (Con el agente de seguimiento del arsenal de Imperio estos mensajes salen solos; aquí los mandas tú.) */
+  var PLAN = [
+    { dia: 0,  t: 'Resumen y canal abierto', d: 'Recuérdale lo que quedó acordado o pendiente y dile que por aquí le resuelves cualquier duda.' },
+    { dia: 2,  t: 'La objeción de frente',   d: 'Responde su objeción principal con un argumento concreto y un caso parecido al suyo (con video si tienes).' },
+    { dia: 4,  t: 'Lo que le gustó',         d: 'Vuelve a lo que vio y le gustó, y aterrízalo: qué tendría funcionando en 30 días.' },
+    { dia: 7,  t: 'Su propia urgencia',      d: 'Usa la fecha o el dolor que mencionó. Pregunta de decisión: ¿ahora o después?' },
+    { dia: 10, t: 'Otra prueba',             d: 'Otro caso de éxito distinto. Pregúntale qué le falta para decidir.' },
+    { dia: 14, t: 'Cierre de ciclo',         d: 'Sin presión: si no es el momento, está bien; si sigue en pie, qué falta para destrabarlo.' }
+  ];
   var CANALES = {instagram:'IG',whatsapp:'WA',web:'WEB',manual:'MANUAL'};
   var page = 1, lastTotal = 0, LIMIT = 50;
 
@@ -849,8 +944,13 @@ function torreHtml(env: Env): string {
   $('drawerBg').addEventListener('click', cerrarFicha);
   document.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ cerrarFicha(); cerrarModal(); } });
 
-  function saludoWa(nombre){
+  function primerNombre(nombre){
     var n = String(nombre || '').trim().split(' ')[0];
+    if(n && (n === n.toUpperCase() || n === n.toLowerCase())) n = n.charAt(0).toUpperCase() + n.slice(1).toLowerCase();
+    return n;
+  }
+  function saludoWa(nombre){
+    var n = primerNombre(nombre);
     return 'Hola' + (n ? ' ' + n : '') + ', te escribo de ' + NEGOCIO + '.';
   }
   function eventoLegible(ev){
@@ -859,6 +959,8 @@ function torreHtml(env: Env): string {
     if(t.indexOf('estado: ') === 0) return { txt: 'Pasó a «' + (NOMBRES[t.slice(8)] || t.slice(8)) + '»' };
     if(t === 'respuestas') return { txt: 'Llenó el formulario' };
     if(t === 'cita') return { txt: 'Agendó una cita', x: p.inicio ? new Date(p.inicio).toLocaleString('es',{ timeZone:TZ, weekday:'long', day:'numeric', month:'long', hour:'numeric', minute:'2-digit', hour12:true }) + ' (tu hora)' : (p.texto || '') };
+    if(t === 'resultado_llamada') return { txt: 'Resultado de la llamada: ' + (NOMBRES[p.resultado] || p.resultado || ''), x: p.nota ? String(p.nota).slice(0, 160) + (String(p.nota).length > 160 ? '…' : '') : '' };
+    if(t === 'nota_agregada') return { txt: 'Agregaste algo a la nota', x: p.texto ? String(p.texto).slice(0, 120) : '' };
     if(t === 'aviso_correo') return p.ok
       ? { txt: 'Te avisé por correo (' + (p.tipo === 'agendo' ? 'agendó' : 'nuevo lead') + ')' }
       : { txt: 'El aviso por correo NO salió', x: p.error || '', mal: true };
@@ -902,6 +1004,33 @@ function torreHtml(env: Env): string {
         html.push('</table>');
       }
 
+      /* ---- Resultado de la llamada (lo marcas tú después de hablar con la persona) ---- */
+      var evsTodos = d.events || [];
+      var ult = null;
+      evsTodos.some(function(ev){ if(ev.type === 'resultado_llamada'){ ult = ev; return true; } return false; });
+      var pr = {}; if(ult){ try { pr = JSON.parse(ult.payload || '{}') || {}; } catch(e){} }
+      html.push('<div class="sec">Resultado de la llamada</div>');
+      if(ult && L.status === pr.resultado){
+        html.push('<div class="res-actual">Marcado como <span class="chip st-' + esc(pr.resultado) + '">' + esc(NOMBRES[pr.resultado] || pr.resultado) + '</span> · ' + esc(fmtFecha(ult.created_at)) +
+          (pr.nota ? '<span class="nota">' + esc(pr.nota) + '</span>' : '') + '</div>');
+        html.push('<form id="formNota" class="res-form"><label class="campo">¿Se te quedó algo por fuera? Agrégalo aquí: se pega a la nota de arriba con la fecha<textarea id="nAgregar" placeholder="Ej: también le mostré la demo; lo que todavía no ve es cuánto le ahorra al mes."></textarea></label><button class="btn ghost full" type="submit" id="nGuardar">Agregar a la nota</button><div id="nMsg" class="mail-msg"></div></form>');
+      }
+      html.push('<div class="resultados">' + RESULTADOS.map(function(r){
+        return '<button class="res' + (L.status === r.v ? ' activo' : '') + '" type="button" data-res="' + r.v + '">' + esc(r.t) + '</button>';
+      }).join('') + '</div>');
+      html.push('<form id="formResultado" class="res-form" hidden><label class="campo">¿Qué pasó en la llamada? Cuenta la objeción, qué le gustó, qué quedó pendiente y las fechas que mencionó: es la guía de tu seguimiento<textarea id="rNota" placeholder="Ej: su objeción es la inversión frente a contratar gente; le gustó la demo; quedó de revisar la propuesta con su esposa; tiene un evento en noviembre."></textarea></label><button class="btn full" type="submit" id="rGuardar">Guardar</button><div id="rMsg" class="mail-msg"></div></form>');
+      if(L.status === 'seguimiento' && ult){
+        var base = parseUTC(ult.created_at).getTime(), hoy = Date.now();
+        html.push('<div class="sec">Plan de seguimiento · 6 toques en 14 días</div>');
+        html.push('<div class="mail-msg" style="margin:0 0 4px;">Desde tu nota del ' + esc(fmtFecha(ult.created_at)) + '. Escríbele con el botón verde de WhatsApp. Cada toque aporta algo nuevo; si responde, conversa y sigue el plan solo si se queda callado.</div>');
+        html.push('<ul class="plan">' + PLAN.map(function(p){
+          var f = new Date(base + p.dia * 86400000);
+          var paso = f.getTime() < hoy - 86400000, esHoy = Math.abs(f.getTime() - hoy) < 86400000;
+          var fecha = f.toLocaleDateString('es', { timeZone: TZ, weekday: 'short', day: 'numeric', month: 'short' });
+          return '<li class="' + (paso ? 'paso' : '') + (esHoy ? ' hoy' : '') + '"><span class="d">día ' + p.dia + ' · ' + esc(fecha) + '</span><span><b>' + esc(p.t) + '.</b> ' + esc(p.d) + '</span></li>';
+        }).join('') + '</ul>');
+      }
+
       html.push('<div class="sec">Cambiar estado</div>');
       html.push('<div style="display:flex;gap:8px;align-items:center;">');
       html.push('<select id="dEstado" class="dsel">');
@@ -921,13 +1050,6 @@ function torreHtml(env: Env): string {
       html.push('<div id="dAvisoMsg" class="mail-msg">' + (X.avisos ? 'Te llega con su WhatsApp, sus respuestas y el botón para escribirle.' : 'Los avisos por correo están apagados: falta configurar Brevo (mira el README).') + '</div>');
 
       var evs = d.events || [];
-      if(evs.length){
-        html.push('<div class="sec">Historia</div>');
-        evs.forEach(function(ev){
-          var e = eventoLegible(ev);
-          html.push('<div class="ev' + (e.mal ? ' mal' : '') + '"><span class="t">' + esc(fmtFecha(ev.created_at)) + '</span><span>' + esc(e.txt) + (e.x ? '<span class="x">' + esc(e.x) + '</span>' : '') + '</span></div>');
-        });
-      }
       var msgs = d.messages || [];
       html.push('<div class="sec">Conversación (' + msgs.length + ')</div>');
       if(msgs.length){
@@ -936,6 +1058,14 @@ function torreHtml(env: Env): string {
         });
       } else {
         html.push('<div class="empty" style="padding:16px 0;">Sin mensajes — llegó por formulario o lo agregaste tú.</div>');
+      }
+      if(evs.length){
+        html.push('<details class="eventos"><summary><span class="sec">Historia (' + evs.length + ')</span><span class="abrir">+ ver</span><span class="cerrar">− esconder</span></summary><div>');
+        evs.forEach(function(ev){
+          var e = eventoLegible(ev);
+          html.push('<div class="ev' + (e.mal ? ' mal' : '') + '"><span class="t">' + esc(fmtFecha(ev.created_at)) + '</span><span>' + esc(e.txt) + (e.x ? '<span class="x">' + esc(e.x) + '</span>' : '') + '</span></div>');
+        });
+        html.push('</div></details>');
       }
       var dr = $('drawer');
       dr.innerHTML = html.join('');
@@ -962,6 +1092,45 @@ function torreHtml(env: Env): string {
           if(r.ok) setTimeout(function(){ abrirFicha(id); }, 600);
         }).catch(function(){ b.disabled = false; b.textContent = '📧 Enviarme este lead al correo'; });
       });
+      /* resultado de la llamada */
+      var formR = dr.querySelector('#formResultado'), elegido = '';
+      var botonesR = dr.querySelectorAll('[data-res]');
+      for(var i = 0; i < botonesR.length; i++){
+        (function(b){
+          b.addEventListener('click', function(){
+            for(var j = 0; j < botonesR.length; j++) botonesR[j].classList.remove('activo');
+            b.classList.add('activo');
+            elegido = b.getAttribute('data-res');
+            formR.hidden = false;
+            dr.querySelector('#rGuardar').textContent = 'Guardar: ' + NOMBRES[elegido];
+            dr.querySelector('#rNota').focus();
+          });
+        })(botonesR[i]);
+      }
+      formR.addEventListener('submit', function(ev){
+        ev.preventDefault();
+        if(!elegido) return;
+        var bR = dr.querySelector('#rGuardar'), mR = dr.querySelector('#rMsg');
+        bR.disabled = true; bR.textContent = 'Guardando…';
+        api('/torre/api/lead/' + id + '/resultado', { method: 'POST', body: { resultado: elegido, nota: dr.querySelector('#rNota').value } }).then(function(r){
+          if(!r.ok){ bR.disabled = false; bR.textContent = 'Guardar: ' + NOMBRES[elegido]; mR.className = 'mail-msg err'; mR.textContent = r.mensaje || 'No se pudo guardar.'; return; }
+          cargarStats(); cargarLeads(); abrirFicha(id);
+        }).catch(function(){ bR.disabled = false; bR.textContent = 'Guardar: ' + NOMBRES[elegido]; mR.className = 'mail-msg err'; mR.textContent = 'No pude conectar. Revisa tu internet.'; });
+      });
+      var fN = dr.querySelector('#formNota');
+      if(fN){
+        fN.addEventListener('submit', function(ev){
+          ev.preventDefault();
+          var ta = dr.querySelector('#nAgregar'), bN = dr.querySelector('#nGuardar'), mN = dr.querySelector('#nMsg');
+          var tx = ta.value.trim();
+          if(!tx || bN.disabled) return;
+          bN.disabled = true; bN.textContent = 'Guardando…';
+          api('/torre/api/lead/' + id + '/nota', { method: 'POST', body: { texto: tx } }).then(function(r){
+            if(!r.ok){ bN.disabled = false; bN.textContent = 'Agregar a la nota'; mN.className = 'mail-msg err'; mN.textContent = r.mensaje || 'No se pudo guardar.'; return; }
+            abrirFicha(id);
+          }).catch(function(){ bN.disabled = false; bN.textContent = 'Agregar a la nota'; mN.className = 'mail-msg err'; mN.textContent = 'No pude conectar. Revisa tu internet.'; });
+        });
+      }
       dr.hidden = false; $('drawerBg').hidden = false;
       dr.scrollTop = 0;
     }).catch(function(){});

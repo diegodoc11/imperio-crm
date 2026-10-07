@@ -13,6 +13,7 @@ Deja de pagarle mensualidad a un CRM. Este es el mismo CRM que usamos en [Imperi
 - 💬 **WhatsApp a un clic**: el número queda con el indicativo de su país (+57...) aunque lo hayan escrito sin él, y la ficha tiene el botón para escribirle con el saludo ya escrito.
 - 📅 **Citas en TU hora**: si un lead de Venezuela agenda a las 4 p. m. de allá, tú lo ves a las 3 p. m. de Bogotá.
 - 🗼 **Torre de Control**: panel visual con leads por día, embudo por temperatura (nuevo → curioso → tibio → caliente → calificado → agendó → comprador), canales y campañas.
+- 📞 **Después de la llamada**: marcas qué pasó (compró, seguimiento, no calificado, no asistió) y dejas tu nota. Si queda en seguimiento, la ficha te arma el **plan de 6 toques en 14 días** con las fechas de cada mensaje.
 - ✍️ **Gestión manual**: agrega leads a mano, cambia su estado, guarda notas de cada uno.
 - 🔐 **Tu clave, tus datos**: la primera vez que abres la Torre creas tu clave. Nadie más entra.
 - 🎨 **Tu marca**: pon el nombre de tu negocio y tu color en 2 líneas de configuración y el panel entero cambia solo.
@@ -35,6 +36,22 @@ Cuando empezaron a entrar leads de verdad desde los anuncios, salieron estos hue
   <img src="docs/aviso.png" alt="Aviso a tu correo: Agendó" width="440">
   <img src="docs/ficha.png" alt="Ficha del lead con botón de WhatsApp" width="260">
 </p>
+
+## 🆕 Novedades v1.2 · lo que pasa después de la llamada
+
+La venta casi nunca se cierra en la primera llamada. Esto es lo que aprendimos haciéndole seguimiento a leads reales:
+
+| Lo que pasaba | Cómo quedó |
+|---|---|
+| Después de la llamada el lead quedaba en «agendó» y nadie sabía qué había pasado. | En la ficha marcas el **resultado de la llamada**: ✅ Compró · ⏳ Seguimiento · ❌ No calificado · 🚫 No asistió, y dejas tu nota. El embudo y el filtro los muestran. |
+| Se te quedaban cosas por fuera de la nota (lo que le mostraste, su objeción, un argumento) y no había cómo sumarlas. | Botón **«Agregar a la nota»**: lo nuevo se pega a la nota con la fecha, sin perder lo anterior. |
+| ¿Cuándo le escribo? ¿Qué le digo? El seguimiento se hacía de memoria y se perdían ventas. | Si lo dejas en seguimiento, la ficha te muestra el **plan de 6 toques en 14 días** (días 0, 2, 4, 7, 10 y 14) con la fecha y el propósito de cada mensaje: resumen, la objeción de frente, lo que le gustó, su propia urgencia, otra prueba y cierre de ciclo. Le escribes con el botón verde de WhatsApp. |
+| La lista de eventos crecía y había que scrollear mucho para llegar a la conversación. | La **historia** pasó al final de la ficha, cerrada, con un botón «+ ver». |
+| «Hola JHON» no se ve bien. | Los nombres salen con mayúscula inicial en el saludo de WhatsApp y en los avisos. |
+
+> Con el agente de seguimiento del arsenal de Imperio, esos 6 mensajes se redactan y se mandan solos a partir de tu nota. Aquí los mandas tú; el plan te dice cuándo y qué.
+
+<p><img src="docs/seguimiento.png" alt="Ficha del lead: resultado de la llamada, nota y plan de seguimiento" width="300"></p>
 
 ## Instalación
 
@@ -154,6 +171,8 @@ Cambias, corres `npx wrangler deploy`, y la Torre se actualiza sola.
 ```bash
 npx wrangler d1 execute imperio-crm-db --remote --command "DELETE FROM config WHERE key IN ('torre_key_hash','torre_key_salt')"
 ```
+
+**¿Puedo cambiar el plan de seguimiento?** Sí: son dos listas al principio del script de la Torre (`PLAN` en `src/torre.ts`), con el día y el propósito de cada toque. Cámbialas y despliega.
 
 **¿Cómo lo actualizo cuando salga versión nueva?** Pídele a Claude: *"actualiza mi Imperio CRM con la última versión del repo"* (el prompt completo está al final de [`INSTALA-CON-CLAUDE.md`](INSTALA-CON-CLAUDE.md)). O a mano: `git pull` + `npx wrangler deploy`. Tus leads no se tocan: viven en tu base de datos, no en el código.
 

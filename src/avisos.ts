@@ -19,7 +19,7 @@
 
 import {
   escapeHtml, colorValido, haciaNegro, linkWhatsApp, normalizarTelefono, paisTelefono, zonaHoraria,
-  ultimasRespuestas, ultimaCita, citaLegible, registrarEvento, type Env,
+  ultimasRespuestas, ultimaCita, citaLegible, registrarEvento, primerNombre, type Env,
 } from "./crm";
 
 const BREVO = "https://api.brevo.com/v3";
@@ -43,7 +43,6 @@ interface LeadAviso {
   source: string | null;
 }
 
-const primerNombre = (n: string | null) => (n || "").trim().split(/\s+/)[0] || "";
 
 // ---------- Enviar el aviso de un lead ----------
 export async function enviarAviso(

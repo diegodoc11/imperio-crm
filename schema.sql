@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS leads (
   phone       TEXT,
   email       TEXT,
   status      TEXT NOT NULL DEFAULT 'nuevo',  -- nuevo | curioso | tibio | caliente | calificado | agendo | comprador | baja
+                                              --  + resultado de la llamada (v1.2): seguimiento | no_calificado | no_asistio
   source      TEXT,                           -- de qué anuncio/campaña/página vino
   notes       TEXT,                           -- tus notas sobre este lead
   created_at  TEXT NOT NULL DEFAULT (datetime('now')),
@@ -40,6 +41,8 @@ CREATE TABLE IF NOT EXISTS messages (
 --   'respuestas'   -> llenó el formulario; payload = { "pregunta": "respuesta" }
 --   'cita'         -> agendó; payload = { "inicio": "2026-09-28T20:00:00.000Z" } (o { "texto": ... })
 --   'aviso_correo' -> te avisó por correo; payload = { "tipo": "nuevo|agendo", "ok": true|false, "error"? }
+--   'resultado_llamada' -> lo que marcaste tras la llamada; payload = { "resultado": "seguimiento|...", "nota": "..." }
+--   'nota_agregada' -> agregaste texto a esa nota; payload = { "texto": "..." }
 -- Puedes agregar los tuyos (pidió precio, asistió a clase, compró, ...).
 CREATE TABLE IF NOT EXISTS events (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
