@@ -4,7 +4,8 @@
 //
 //  - POST /lead      : captura un lead (desde tu landing, formulario o agenda)
 //  - GET  /lead/:id  : ficha completa de un lead (requiere tu clave)
-//  - /torre          : Torre de Control — el panel visual (torre.ts)
+//  - /torre          : Torre de Control — el panel visual (torre.ts):
+//                      Hoy · Resumen · Tablero, la ficha de cada lead, ventas y cobros
 //  - Avisos a tu correo cuando llega un lead o agenda (avisos.ts)
 //
 //  Las tablas de la base de datos se crean SOLAS la primera vez.
@@ -67,10 +68,37 @@ async function crearTablas(env: Env): Promise<void> {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )`
     ),
+    // v1.3: ventas y cobros. Una venta puede pagarse de contado o en cuotas (cada pago es una fila).
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS ventas (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        lead_id    INTEGER NOT NULL,
+        total      REAL NOT NULL,
+        comision   REAL NOT NULL DEFAULT 0,
+        cuotas     INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (lead_id) REFERENCES leads(id)
+      )`
+    ),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS pagos (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        venta_id   INTEGER NOT NULL,
+        monto      REAL NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (venta_id) REFERENCES ventas(id)
+      )`
+    ),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_lead ON messages(lead_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_lead   ON events(lead_id)`),
+    // v1.3: con muchos eventos, buscar "el último resultado de este lead" o "lo de hoy" sin
+    // estos índices recorre toda la tabla y gasta el cupo diario gratis de la base de datos.
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_lead_type    ON events(lead_id, type)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_type_created ON events(type, created_at)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_leads_status  ON leads(status)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_leads_channel ON leads(channel, external_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_ventas_lead   ON ventas(lead_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_pagos_venta   ON pagos(venta_id)`),
   ]);
 }
 

@@ -23,9 +23,9 @@ Hazlo tú por mí, explicándome cada paso en español sencillo (no soy programa
 3. Crea mi base de datos con `npx wrangler d1 create imperio-crm-db` y pega el
    database_id que devuelva en wrangler.jsonc.
 
-4. Pregúntame el nombre de mi negocio, mi color de marca favorito y mi país.
-   Con eso llena BUSINESS_NAME, BRAND_COLOR, TIMEZONE y PAIS_TELEFONO
-   (el indicativo de mi país, sin el +) en wrangler.jsonc.
+4. Pregúntame el nombre de mi negocio, mi color de marca favorito, mi país y en qué
+   moneda vendo. Con eso llena BUSINESS_NAME, BRAND_COLOR, TIMEZONE, PAIS_TELEFONO
+   (el indicativo de mi país, sin el +) y MONEDA (USD, COP, MXN...) en wrangler.jsonc.
 
 5. Despliega con `npx wrangler deploy`.
 
@@ -68,8 +68,9 @@ Abre Claude Code en la carpeta de tu CRM y pégale esto:
 Actualiza mi Imperio CRM con la última versión de https://github.com/diegodoc11/imperio-crm
 
 - Trae los cambios del repo sin perder MI configuración de wrangler.jsonc
-  (database_id, BUSINESS_NAME, BRAND_COLOR, TIMEZONE). Agrega las variables
-  nuevas que falten y pregúntame lo que necesites (por ejemplo, mi país).
+  (database_id, BUSINESS_NAME, BRAND_COLOR, TIMEZONE, PAIS_TELEFONO). Agrega las
+  variables nuevas que falten y pregúntame lo que necesites (por ejemplo, mi país
+  o en qué moneda vendo para MONEDA).
 - Despliega con `npx wrangler deploy` y confirma que /health responde con la versión nueva.
 - Si la versión trae avisos al correo y yo no los tengo activos, guíame para activarlos.
 - Mis leads no se tocan: viven en la base de datos, no en el código.

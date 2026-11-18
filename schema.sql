@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS messages (
 --   'aviso_correo' -> te avisó por correo; payload = { "tipo": "nuevo|agendo", "ok": true|false, "error"? }
 --   'resultado_llamada' -> lo que marcaste tras la llamada; payload = { "resultado": "seguimiento|...", "nota": "..." }
 --   'nota_agregada' -> agregaste texto a esa nota; payload = { "texto": "..." }
+--   (v1.3) 'venta' / 'pago' / 'venta_borrada' / 'pago_borrado' -> lo que registraste en Ventas y cobros
+--   (v1.3) 'telefono_corregido' -> se arregló su WhatsApp; payload = { "antes", "despues", "por": "automatico|torre", "motivo" }
+--   Si lo mueves desde la Torre, 'estado: X' trae payload = { "de": "estado anterior", "por": "torre" }
 -- Puedes agregar los tuyos (pidió precio, asistió a clase, compró, ...).
 CREATE TABLE IF NOT EXISTS events (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +63,30 @@ CREATE TABLE IF NOT EXISTS config (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Ventas y cobros (v1.3): una venta puede pagarse de contado o en cuotas; cada pago es una fila en `pagos`.
+CREATE TABLE IF NOT EXISTS ventas (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  lead_id    INTEGER NOT NULL,
+  total      REAL NOT NULL,                   -- precio total, en tu MONEDA
+  comision   REAL NOT NULL DEFAULT 0,         -- lo que se queda la pasarela, el vendedor o el closer
+  cuotas     INTEGER NOT NULL DEFAULT 1,      -- 1 = de contado
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (lead_id) REFERENCES leads(id)
+);
+
+CREATE TABLE IF NOT EXISTS pagos (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  venta_id   INTEGER NOT NULL,
+  monto      REAL NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (venta_id) REFERENCES ventas(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_lead ON messages(lead_id);
 CREATE INDEX IF NOT EXISTS idx_events_lead   ON events(lead_id);
+CREATE INDEX IF NOT EXISTS idx_events_lead_type    ON events(lead_id, type);     -- v1.3: "el último resultado de este lead"
+CREATE INDEX IF NOT EXISTS idx_events_type_created ON events(type, created_at);  -- v1.3: "lo de hoy" sin recorrer toda la tabla
 CREATE INDEX IF NOT EXISTS idx_leads_status  ON leads(status);
 CREATE INDEX IF NOT EXISTS idx_leads_channel ON leads(channel, external_id);
+CREATE INDEX IF NOT EXISTS idx_ventas_lead   ON ventas(lead_id);
+CREATE INDEX IF NOT EXISTS idx_pagos_venta   ON pagos(venta_id);

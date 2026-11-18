@@ -4,7 +4,7 @@
 //  usan el Worker (index.ts), la Torre (torre.ts) y los avisos (avisos.ts).
 // ============================================================
 
-export const VERSION = "1.2.0";
+export const VERSION = "1.3.0";
 
 export interface Env {
   DB: D1Database;
@@ -12,6 +12,7 @@ export interface Env {
   BRAND_COLOR?: string;
   TIMEZONE?: string;
   PAIS_TELEFONO?: string; // indicativo de tu país ("57" = Colombia): completa los WhatsApp que llegan sin él
+  MONEDA?: string; // en qué moneda vendes ("USD" por defecto): sale en las ventas y cobros de la Torre
   TORRE_KEY?: string; // opcional: clave fija por secreto (si no, se crea en la primera visita a /torre)
   // ---- Avisos a tu correo (opcional, por Brevo) ----
   BREVO_API_KEY?: string; // secreto
@@ -99,37 +100,157 @@ export function paisTelefono(env: Env): string {
   return p || "57";
 }
 
-// "+573001234567" o null si no se puede saber el país.
-export function normalizarTelefono(raw: unknown, pais = "57"): string | null {
-  const limpio = String(raw ?? "").trim();
-  if (!limpio) return null;
-  let d = limpio.replace(/\D/g, "");
-  if (limpio.startsWith("+") || limpio.startsWith("00")) {
-    if (!limpio.startsWith("+")) d = d.slice(2);
-    return d.length >= 8 && d.length <= 15 ? "+" + d : null;
-  }
+// Nombre de cada país, para los botones de «¿de qué país es?» de la Torre.
+const NOMBRE_PAIS: Record<string, string> = {
+  "57": "Colombia", "52": "México", "593": "Ecuador", "51": "Perú", "56": "Chile", "58": "Venezuela",
+  "54": "Argentina", "591": "Bolivia", "595": "Paraguay", "598": "Uruguay", "506": "Costa Rica", "507": "Panamá",
+  "502": "Guatemala", "503": "El Salvador", "504": "Honduras", "505": "Nicaragua", "1": "EE. UU. / Rep. Dominicana",
+  "34": "España", "55": "Brasil",
+};
+
+export type EstadoTelefono = "ok" | "corregido" | "dudoso" | "invalido";
+export interface OpcionPais { pais: string; telefono: string }
+export interface Diagnostico {
+  estado: EstadoTelefono;
+  telefono: string | null; // el número bueno (ok / corregido); null si es dudoso o inválido
+  opciones: OpcionPais[]; // si es dudoso: los países posibles, con el número ya armado
+  motivo: string; // en palabras, para la Torre y la historia del lead
+}
+
+// ¿El número (sin indicativo) cabe como celular de ese país? Devuelve el número completo o null.
+function comoCelularDe(pais: string, d: string): string | null {
   const p = CELULARES[pais];
-  if (p) {
-    const cuerpo = (x: string) => x.length === p.largo && (!p.inicio || p.inicio.test(x));
-    // 1) Número local: 300 123 4567 (o 099 123 4567 donde se escribe el 0).
-    const local = p.cero && d.startsWith("0") ? d.slice(1) : d;
-    if (cuerpo(local)) return "+" + pais + (p.extra ?? "") + local;
-    // 2) Trae el indicativo pero le faltó el "+": 573001234567.
-    if (d.startsWith(pais)) {
-      let resto = d.slice(pais.length);
-      if (p.extra && resto.length === p.largo + p.extra.length && resto.startsWith(p.extra)) resto = resto.slice(p.extra.length);
-      if (cuerpo(resto)) return "+" + pais + (p.extra ?? "") + resto;
+  if (!p) return null;
+  const cuerpo = (x: string) => x.length === p.largo && (!p.inicio || p.inicio.test(x));
+  // Número local: 300 123 4567 (o 099 123 4567 donde se escribe el 0).
+  const local = p.cero && d.startsWith("0") ? d.slice(1) : d;
+  if (cuerpo(local)) return "+" + pais + (p.extra ?? "") + local;
+  return null;
+}
+
+// Mira un número tal como lo escribió la persona y dice si sirve, si se pudo corregir solo
+// o qué le falta. Lo aprendido con leads reales (v1.3):
+//  - La gente escribe el "+" pero no el indicativo: "+3001234567". Antes se guardaba así y
+//    ningún WhatsApp le llegaba. Ahora, si es un celular de TU país, se completa solo.
+//  - Si el número no es de tu país, el CRM no adivina: te muestra los países posibles y tú
+//    eliges con un toque en la pestaña «Hoy» (o en la ficha).
+export function diagnosticarTelefono(raw: unknown, pais = "57"): Diagnostico {
+  const limpio = String(raw ?? "").trim();
+  if (!limpio) return { estado: "invalido", telefono: null, opciones: [], motivo: "sin número" };
+  const conMas = limpio.startsWith("+") || limpio.startsWith("00");
+  let d = limpio.replace(/\D/g, "");
+  if (limpio.startsWith("00")) d = d.slice(2);
+  if (conMas) d = d.replace(/^0+/, ""); // "+05 69…": el 0 sobra
+  if (!d) return { estado: "invalido", telefono: null, opciones: [], motivo: "sin dígitos" };
+  const p = CELULARES[pais];
+  const nombre = NOMBRE_PAIS[pais] || "tu país";
+
+  // 1) Celular de TU país sin indicativo (con o sin "+"): se completa solo.
+  if (d.length <= 11) {
+    const propio = comoCelularDe(pais, d);
+    if (propio) {
+      return {
+        estado: "corregido", telefono: propio, opciones: [],
+        motivo: conMas ? `escribió el + sin el ${pais} (celular de ${nombre})` : `celular de ${nombre} sin el ${pais}`,
+      };
     }
   }
-  // 3) Número largo de otro país que ya trae su indicativo (525512345678).
-  if (!d.startsWith("0") && d.length >= 11 && d.length <= 15) return "+" + d;
-  return null;
+  // 2) Trae el indicativo de tu país pero le faltó el "+": 573001234567.
+  if (!conMas && p && d.startsWith(pais)) {
+    let resto = d.slice(pais.length);
+    if (p.extra && resto.length === p.largo + p.extra.length && resto.startsWith(p.extra)) resto = resto.slice(p.extra.length);
+    const propio = comoCelularDe(pais, resto);
+    if (propio) return { estado: "corregido", telefono: propio, opciones: [], motivo: "le faltaba el +" };
+  }
+  // 3) Número internacional completo (11 a 15 dígitos): con "+" se confía; sin "+" solo le faltaba.
+  if (d.length >= 11 && d.length <= 15) {
+    const tel = "+" + d;
+    if (conMas) return tel === limpio ? { estado: "ok", telefono: tel, opciones: [], motivo: "ya estaba bien" } : { estado: "corregido", telefono: tel, opciones: [], motivo: "se limpiaron espacios o ceros de sobra" };
+    if (!d.startsWith("0")) return { estado: "corregido", telefono: tel, opciones: [], motivo: "le faltaba el +" };
+  }
+  if (d.length > 15) return { estado: "invalido", telefono: null, opciones: [], motivo: "tiene más dígitos de la cuenta" };
+
+  // 4) Número nacional que NO es de tu país: ¿de qué países podría ser? Tú eliges.
+  const posibles: Array<{ codigo: string; op: OpcionPais }> = [];
+  for (const otro of Object.keys(CELULARES)) {
+    if (otro === pais) continue;
+    const tel = comoCelularDe(otro, d);
+    if (tel) posibles.push({ codigo: otro, op: { pais: NOMBRE_PAIS[otro] || "+" + otro, telefono: tel } });
+  }
+  // Los países donde el celular empieza por un dígito fijo van primero: son más probables.
+  posibles.sort((a, b) => (CELULARES[a.codigo].inicio ? 0 : 1) - (CELULARES[b.codigo].inicio ? 0 : 1));
+  const opciones = posibles.map((x) => x.op);
+  if (p && d.length === p.largo - 1 && (!p.inicio || p.inicio.test(d))) {
+    return { estado: "invalido", telefono: null, opciones: [], motivo: `parece un celular de ${nombre} al que le falta un dígito` };
+  }
+  if (opciones.length) {
+    return {
+      estado: "dudoso", telefono: null, opciones: opciones.slice(0, 4),
+      motivo: `no es un celular de ${nombre}; puede ser de ${opciones.slice(0, 4).map((o) => o.pais).join(", ")}`,
+    };
+  }
+  return { estado: "invalido", telefono: null, opciones: [], motivo: `no parece un celular (${d.length} dígitos)` };
+}
+
+// "+573001234567" o null si no se puede saber el país.
+export function normalizarTelefono(raw: unknown, pais = "57"): string | null {
+  return diagnosticarTelefono(raw, pais).telefono;
+}
+
+// Guarda el número bueno en la ficha y lo deja en la historia (evento `telefono_corregido`).
+export async function aplicarTelefono(
+  env: Env, leadId: number, telefono: string, por: "automatico" | "torre", motivo = ""
+): Promise<{ ok: boolean; telefono?: string; mensaje?: string }> {
+  const d = diagnosticarTelefono(telefono, paisTelefono(env));
+  if (!d.telefono) return { ok: false, mensaje: "Ese número no sirve: " + d.motivo + ". Escríbelo con el indicativo, ej. +57 300 123 4567." };
+  const lead = await env.DB.prepare("SELECT phone FROM leads WHERE id = ?").bind(leadId).first<{ phone: string | null }>();
+  if (!lead) return { ok: false, mensaje: "No encontré ese lead." };
+  if (lead.phone === d.telefono) return { ok: true, telefono: d.telefono };
+  await env.DB.prepare("UPDATE leads SET phone = ? WHERE id = ?").bind(d.telefono, leadId).run();
+  await registrarEvento(env, leadId, "telefono_corregido", { antes: lead.phone, despues: d.telefono, por, motivo: motivo || d.motivo });
+  return { ok: true, telefono: d.telefono };
+}
+
+// Barrido de la base: corrige solos los que no tienen duda y separa los que necesitan tu toque.
+// Corre cada vez que abres la pestaña «Hoy» (no hace falta programar nada).
+export interface TelefonoRevisado {
+  lead: number; nombre: string | null; status: string; antes: string;
+  estado: EstadoTelefono; despues?: string; opciones?: OpcionPais[]; motivo: string;
+}
+const SQL_SOSPECHOSOS =
+  "phone IS NOT NULL AND phone <> '' AND (phone NOT LIKE '+%' OR length(phone) < 12 OR phone LIKE '+0%' OR phone LIKE '% %' OR phone LIKE '%-%')";
+
+export async function corregirTelefonos(env: Env): Promise<{ corregidos: TelefonoRevisado[]; dudosos: TelefonoRevisado[]; invalidos: TelefonoRevisado[] }> {
+  const out = { corregidos: [] as TelefonoRevisado[], dudosos: [] as TelefonoRevisado[], invalidos: [] as TelefonoRevisado[] };
+  const filas = await env.DB.prepare(
+    `SELECT id, name, phone, status FROM leads WHERE ${SQL_SOSPECHOSOS} AND status <> 'baja' ORDER BY id DESC LIMIT 200`
+  ).all<{ id: number; name: string | null; phone: string; status: string }>();
+  const pais = paisTelefono(env);
+  for (const l of filas.results ?? []) {
+    const d = diagnosticarTelefono(l.phone, pais);
+    const base: TelefonoRevisado = { lead: l.id, nombre: l.name, status: l.status, antes: l.phone, estado: d.estado, motivo: d.motivo };
+    if (d.telefono && d.telefono !== l.phone) {
+      await aplicarTelefono(env, l.id, d.telefono, "automatico", d.motivo);
+      out.corregidos.push({ ...base, estado: "corregido", despues: d.telefono });
+    } else if (d.estado === "dudoso") {
+      out.dudosos.push({ ...base, opciones: d.opciones });
+    } else if (d.estado === "invalido") {
+      out.invalidos.push(base);
+    }
+  }
+  return out;
 }
 
 // Link que abre el chat de WhatsApp con un saludo ya escrito.
 export function linkWhatsApp(e164: string | null, saludo = ""): string | null {
   if (!e164) return null;
   return "https://wa.me/" + e164.slice(1) + (saludo ? "?text=" + encodeURIComponent(saludo) : "");
+}
+
+// ---------- Moneda de tus ventas ----------
+export function moneda(env: Env): string {
+  const m = String(env.MONEDA || "USD").trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(m) ? m : "USD";
 }
 
 // ---------- Fechas en TU zona horaria ----------

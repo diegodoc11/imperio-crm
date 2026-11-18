@@ -12,6 +12,13 @@
 //  - POST /torre/api/lead/:id/nota    : agregar texto a la nota de ese resultado (sin reiniciar nada)
 //  - POST /torre/api/lead/nuevo       : agregar un lead a mano
 //  - POST /torre/api/lead/:id/aviso   : mandarte a tu correo la ficha del lead (prueba tus avisos)
+//  ---- v1.3 ----
+//  - GET  /torre/api/hoy              : lo que tienes que hacer hoy (citas, seguimientos, lo que se cae, teléfonos)
+//  - GET  /torre/api/tablero          : el embudo en columnas (curiosos → calificados → agendó → seguimiento → compró → fuera)
+//  - POST /torre/api/lead/:id/telefono  : guardar el WhatsApp corregido (eliges el país o lo escribes)
+//  - POST /torre/api/lead/:id/venta   : registrar una venta (total, comisiones, cuotas, primer pago)
+//  - POST /torre/api/venta/:id/pago   : registrar el pago de una cuota
+//  - POST /torre/api/venta/:id/borrar y /torre/api/pago/:id/borrar : corregir errores
 //
 //  Auth: cabecera x-torre-key. La clave se crea en la PRIMERA visita a /torre
 //  (se guarda con hash en la tabla config; nunca en texto plano) o, si
@@ -19,10 +26,53 @@
 // ============================================================
 
 import {
-  json, texto, escapeHtml, upsertLead, getLeadContext, normalizarTelefono, paisTelefono, zonaHoraria,
-  ultimasRespuestas, ultimaCita, citaLegible, colorValido, canal, haciaBlanco, haciaNegro, ESTADOS_VALIDOS, ESTADOS_DE_LLAMADA, type Env,
+  json, texto, escapeHtml, upsertLead, getLeadContext, normalizarTelefono, diagnosticarTelefono, aplicarTelefono, corregirTelefonos,
+  paisTelefono, zonaHoraria, moneda, primerNombre, linkWhatsApp, fechaLegible,
+  ultimasRespuestas, ultimaCita, citaLegible, colorValido, canal, haciaBlanco, haciaNegro, ESTADOS_VALIDOS, ESTADOS_DE_LLAMADA,
+  type Cita, type Env,
 } from "./crm";
 import { enviarAviso, avisosConfigurados } from "./avisos";
+
+// ---------- Plan de seguimiento después de la llamada: 6 toques en 14 días ----------
+// Cada toque tiene un propósito. Lo usan la ficha, el tablero y la pestaña «Hoy».
+// Cámbialo a tu gusto (día y propósito) y despliega.
+// (Con el agente de seguimiento del arsenal de Imperio estos mensajes salen solos; aquí los mandas tú.)
+const PLAN = [
+  { dia: 0, t: "Resumen y canal abierto", d: "Recuérdale lo que quedó acordado o pendiente y dile que por aquí le resuelves cualquier duda." },
+  { dia: 2, t: "La objeción de frente", d: "Responde su objeción principal con un argumento concreto y un caso parecido al suyo (con video si tienes)." },
+  { dia: 4, t: "Lo que le gustó", d: "Vuelve a lo que vio y le gustó, y aterrízalo: qué tendría funcionando en 30 días." },
+  { dia: 7, t: "Su propia urgencia", d: "Usa la fecha o el dolor que mencionó. Pregunta de decisión: ¿ahora o después?" },
+  { dia: 10, t: "Otra prueba", d: "Otro caso de éxito distinto. Pregúntale qué le falta para decidir." },
+  { dia: 14, t: "Cierre de ciclo", d: "Sin presión: si no es el momento, está bien; si sigue en pie, qué falta para destrabarlo." },
+];
+
+// ---------- Fechas en la zona horaria del negocio ----------
+const diaLocal = (d: Date, tz: string) => new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(d); // "2026-11-18"
+const diasEntre = (desde: Date, hasta: Date, tz: string) =>
+  Math.round((Date.parse(diaLocal(hasta, tz)) - Date.parse(diaLocal(desde, tz))) / 86400000);
+const deSqlite = (s: string) => new Date(String(s).replace(" ", "T") + "Z"); // created_at de SQLite (UTC)
+const horaLocal = (iso: string, tz: string) =>
+  new Intl.DateTimeFormat("es", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: tz }).format(new Date(iso));
+const fechaCorta = (d: Date, tz: string) =>
+  new Intl.DateTimeFormat("es", { weekday: "short", day: "numeric", month: "short", timeZone: tz }).format(d);
+function leerJson<T>(s: string | null | undefined): T | null {
+  if (!s) return null;
+  try { return JSON.parse(s) as T; } catch { return null; }
+}
+
+// En qué toque del plan va alguien en seguimiento (contando desde tu nota de la llamada).
+export interface PasoPlan { n: number; de: number; dia: number; t: string; d: string; fecha: string; estado: "hoy" | "proximo" | "terminado"; dias: number }
+function pasoDelPlan(notaAt: string, tz: string, ahora = new Date()): PasoPlan {
+  const base = deSqlite(notaAt);
+  const dias = diasEntre(base, ahora, tz);
+  const i = PLAN.findIndex((p) => p.dia >= dias);
+  if (i < 0) {
+    const u = PLAN[PLAN.length - 1];
+    return { n: PLAN.length, de: PLAN.length, dia: u.dia, t: u.t, d: u.d, fecha: fechaCorta(new Date(base.getTime() + u.dia * 86400000), tz), estado: "terminado", dias };
+  }
+  const p = PLAN[i];
+  return { n: i + 1, de: PLAN.length, dia: p.dia, t: p.t, d: p.d, fecha: fechaCorta(new Date(base.getTime() + p.dia * 86400000), tz), estado: p.dia === dias ? "hoy" : "proximo", dias };
+}
 
 // ---------- Clave de la Torre ----------
 async function sha256Hex(s: string): Promise<string> {
@@ -68,7 +118,19 @@ export async function handleTorre(request: Request, env: Env, pathname: string):
   const url = new URL(request.url);
   if (pathname === "/torre/api/stats" && request.method === "GET") return torreStats(env);
   if (pathname === "/torre/api/leads" && request.method === "GET") return torreLeads(env, url);
+  if (pathname === "/torre/api/hoy" && request.method === "GET") return torreHoy(env);
+  if (pathname === "/torre/api/tablero" && request.method === "GET") return torreTablero(env);
   if (pathname === "/torre/api/lead/nuevo" && request.method === "POST") return torreLeadNuevo(request, env);
+  if (request.method === "POST") {
+    let mv = pathname.match(/^\/torre\/api\/lead\/(\d+)\/venta$/);
+    if (mv) return torreVenta(request, env, Number(mv[1]));
+    mv = pathname.match(/^\/torre\/api\/lead\/(\d+)\/telefono$/);
+    if (mv) return torreTelefono(request, env, Number(mv[1]));
+    mv = pathname.match(/^\/torre\/api\/venta\/(\d+)\/pago$/);
+    if (mv) return torrePago(request, env, Number(mv[1]));
+    const mb = pathname.match(/^\/torre\/api\/(venta|pago)\/(\d+)\/borrar$/);
+    if (mb) return torreBorrar(env, mb[1] as "venta" | "pago", Number(mb[2]));
+  }
 
   let m = pathname.match(/^\/torre\/api\/lead\/(\d+)$/);
   if (m && request.method === "GET") return torreLead(env, Number(m[1]));
@@ -147,8 +209,13 @@ async function torreStats(env: Env): Promise<Response> {
     db.prepare(
       "SELECT COALESCE(NULLIF(source,''),'(sin origen)') AS s, COUNT(*) AS n FROM leads GROUP BY s ORDER BY n DESC LIMIT 8"
     ),
+    db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(total),0) AS total, COALESCE(SUM(comision),0) AS comision FROM ventas"),
+    db.prepare("SELECT COALESCE(SUM(monto),0) AS cobrado FROM pagos"),
   ]);
   const first = (i: number) => (rs[i].results?.[0] as { n: number } | undefined)?.n ?? 0;
+  const v = (rs[8].results?.[0] ?? {}) as { n?: number; total?: number; comision?: number };
+  const cobrado = ((rs[9].results?.[0] ?? {}) as { cobrado?: number }).cobrado ?? 0;
+  const r2 = (n: number) => Math.round(n * 100) / 100;
   return json({
     ok: true,
     total: first(0),
@@ -159,6 +226,14 @@ async function torreStats(env: Env): Promise<Response> {
     por_canal: rs[5].results ?? [],
     por_dia: rs[6].results ?? [],
     origenes: rs[7].results ?? [],
+    // v1.3: lo que vendiste, lo que te queda después de comisiones, lo cobrado y lo que falta por cobrar.
+    ventas: {
+      n: v.n ?? 0,
+      total: r2(v.total ?? 0),
+      neto: r2((v.total ?? 0) - (v.comision ?? 0)),
+      cobrado: r2(cobrado),
+      por_cobrar: r2(Math.max(0, (v.total ?? 0) - cobrado)),
+    },
   });
 }
 
@@ -200,17 +275,31 @@ async function torreLeads(env: Env, url: URL): Promise<Response> {
 async function torreLead(env: Env, id: number): Promise<Response> {
   const ctx = await getLeadContext(env, id);
   if (!ctx) return json({ ok: false, error: "not_found" }, 404);
-  const [ev, respuestas, cita] = await Promise.all([
-    env.DB.prepare("SELECT type, payload, created_at FROM events WHERE lead_id = ? ORDER BY id DESC LIMIT 100")
+  const [ev, respuestas, cita, vs, ps] = await Promise.all([
+    env.DB.prepare("SELECT type, payload, created_at FROM events WHERE lead_id = ? ORDER BY id DESC LIMIT 200")
       .bind(id)
       .all(),
     ultimasRespuestas(env, id),
     ultimaCita(env, id),
+    env.DB.prepare("SELECT id, total, comision, cuotas, created_at FROM ventas WHERE lead_id = ? ORDER BY id").bind(id).all<{ id: number }>(),
+    env.DB.prepare(
+      "SELECT p.id, p.venta_id, p.monto, p.created_at FROM pagos p JOIN ventas v ON v.id = p.venta_id WHERE v.lead_id = ? ORDER BY p.id"
+    ).bind(id).all<{ venta_id: number }>(),
   ]);
+  const pagos = ps.results ?? [];
+  const ventas = (vs.results ?? []).map((v) => ({ ...v, pagos: pagos.filter((p) => p.venta_id === v.id) }));
   // Lo que la ficha necesita ya masticado: WhatsApp con indicativo, sus respuestas y la cita en TU hora.
-  const whatsapp = normalizarTelefono((ctx.lead as { phone?: string }).phone, paisTelefono(env));
-  const extra = { whatsapp, respuestas, cita: citaLegible(cita, zonaHoraria(env)), avisos: avisosConfigurados(env) };
-  return json({ ok: true, ...ctx, events: ev.results ?? [], extra });
+  const phone = (ctx.lead as { phone?: string }).phone;
+  const tel = diagnosticarTelefono(phone, paisTelefono(env));
+  const extra = {
+    whatsapp: tel.telefono,
+    telefono: phone ? { estado: tel.estado, opciones: tel.opciones, motivo: tel.motivo } : null,
+    respuestas,
+    cita: citaLegible(cita, zonaHoraria(env)),
+    avisos: avisosConfigurados(env),
+    moneda: moneda(env),
+  };
+  return json({ ok: true, ...ctx, events: ev.results ?? [], ventas, extra });
 }
 
 // ---------- /torre/api/lead/:id/aviso : mándame este lead al correo ----------
@@ -228,16 +317,390 @@ async function torreAviso(env: Env, id: number, torreUrl: string): Promise<Respo
 }
 
 // ---------- /torre/api/lead/:id/estado : mover en el embudo ----------
+// Desde la ficha o arrastrando la tarjeta en el tablero. Devuelve de dónde venía para el «Deshacer».
 async function torreCambiarEstado(request: Request, env: Env, id: number): Promise<Response> {
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-  const estado = typeof body.status === "string" ? body.status.trim() : "";
-  if (!ESTADOS_VALIDOS.includes(estado)) return json({ ok: false, error: "estado_invalido" }, 400);
-  const r = await env.DB.prepare("UPDATE leads SET status = ? WHERE id = ?").bind(estado, id).run();
-  if (!r.meta.changes) return json({ ok: false, error: "not_found" }, 404);
-  await env.DB.prepare("INSERT INTO events (lead_id, type) VALUES (?, ?)")
-    .bind(id, `estado: ${estado}`)
+  const pedido = body.status ?? body.estado;
+  const estado = typeof pedido === "string" ? pedido.trim() : "";
+  if (!ESTADOS_VALIDOS.includes(estado)) return json({ ok: false, error: "estado_invalido", mensaje: "Estado no válido." }, 400);
+  const lead = await env.DB.prepare("SELECT status FROM leads WHERE id = ?").bind(id).first<{ status: string }>();
+  if (!lead) return json({ ok: false, error: "not_found", mensaje: "No encontré ese lead." }, 404);
+  if (lead.status === estado) return json({ ok: true, de: lead.status, mensaje: "ya estaba ahí." });
+  await env.DB.batch([
+    env.DB.prepare("UPDATE leads SET status = ?, last_seen = datetime('now') WHERE id = ?").bind(estado, id),
+    env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, ?, ?)")
+      .bind(id, `estado: ${estado}`, JSON.stringify({ de: lead.status, por: "torre" })),
+  ]);
+  const MSG: Record<string, string> = {
+    curioso: "volvió a Curiosos.",
+    calificado: "pasó a Calificados. El siguiente paso es que agende.",
+    agendo: "pasó a Agendó. Si tu agenda manda la fecha al CRM, la ves en tu hora en su ficha.",
+    baja: "quedó en baja: sale de tus pendientes.",
+    seguimiento: "volvió a Seguimiento.",
+    comprador: "volvió a Compró.",
+  };
+  return json({ ok: true, de: lead.status, mensaje: MSG[estado] || "listo." });
+}
+
+// ---------- /torre/api/lead/:id/telefono : el WhatsApp corregido ----------
+async function torreTelefono(request: Request, env: Env, id: number): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const tel = texto(body.telefono, 40);
+  if (!tel) return json({ ok: false, mensaje: "Escribe el número con el indicativo del país." }, 400);
+  const r = await aplicarTelefono(env, id, tel, "torre", "lo corregiste en la Torre");
+  return json(r.ok ? { ok: true, telefono: r.telefono, mensaje: "Número guardado: " + r.telefono } : { ok: false, mensaje: r.mensaje }, r.ok ? 200 : 400);
+}
+
+// ---------- Ventas y cobros (v1.3) ----------
+// Montos en tu moneda. La página ya los interpreta ("1.800" = 1800, "666,67" = 666.67); aquí se validan.
+function monto(v: unknown, min: number, max: number): number | null {
+  const n = typeof v === "number" ? v : Number(v);
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return Math.round(n * 100) / 100;
+}
+const dinero = (env: Env, n: number) => moneda(env) + " " + n.toLocaleString("es-CO", { maximumFractionDigits: 2 });
+
+async function torreVenta(request: Request, env: Env, leadId: number): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const total = monto(body.total, 0.01, 1_000_000_000);
+  if (total === null) return json({ ok: false, mensaje: "Escribe el precio total de la venta." }, 400);
+  const comision = monto(body.comision ?? 0, 0, total);
+  if (comision === null) return json({ ok: false, mensaje: "Las comisiones no pueden ser más que el precio total." }, 400);
+  const cuotas = Math.round(Number(body.cuotas ?? 1));
+  if (!(cuotas >= 1 && cuotas <= 24)) return json({ ok: false, mensaje: "Las cuotas van de 1 (contado) a 24." }, 400);
+  const primerPago = monto(body.pago ?? 0, 0, total);
+  if (primerPago === null) return json({ ok: false, mensaje: "El primer pago no puede ser más que el precio total." }, 400);
+  const lead = await env.DB.prepare("SELECT id FROM leads WHERE id = ?").bind(leadId).first();
+  if (!lead) return json({ ok: false, mensaje: "No encontré ese lead." }, 404);
+
+  const r = await env.DB.prepare("INSERT INTO ventas (lead_id, total, comision, cuotas) VALUES (?, ?, ?, ?)")
+    .bind(leadId, total, comision, cuotas)
     .run();
-  return json({ ok: true });
+  const ventaId = Number(r.meta.last_row_id);
+  const neto = Math.round((total - comision) * 100) / 100;
+  await env.DB.batch([
+    ...(primerPago > 0 ? [env.DB.prepare("INSERT INTO pagos (venta_id, monto) VALUES (?, ?)").bind(ventaId, primerPago)] : []),
+    env.DB.prepare("UPDATE leads SET status = 'comprador', last_seen = datetime('now') WHERE id = ?").bind(leadId),
+    env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, 'venta', ?)")
+      .bind(leadId, JSON.stringify({ venta_id: ventaId, total, comision, neto, cuotas, primer_pago: primerPago })),
+  ]);
+  return json({ ok: true, venta_id: ventaId, mensaje: "Venta guardada: te quedan " + dinero(env, neto) + "." });
+}
+
+async function torrePago(request: Request, env: Env, ventaId: number): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const venta = await env.DB.prepare(
+    "SELECT v.lead_id, v.total, COALESCE((SELECT SUM(monto) FROM pagos WHERE venta_id = v.id), 0) AS pagado FROM ventas v WHERE v.id = ?"
+  ).bind(ventaId).first<{ lead_id: number; total: number; pagado: number }>();
+  if (!venta) return json({ ok: false, mensaje: "No encontré esa venta." }, 404);
+  const falta = Math.round((venta.total - venta.pagado) * 100) / 100;
+  if (falta <= 0) return json({ ok: false, mensaje: "Esta venta ya está pagada completa." }, 400);
+  const m = monto(body.monto, 0.01, falta);
+  if (m === null) return json({ ok: false, mensaje: "Escribe un pago de máximo lo que falta (" + dinero(env, falta) + ")." }, 400);
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO pagos (venta_id, monto) VALUES (?, ?)").bind(ventaId, m),
+    env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, 'pago', ?)")
+      .bind(venta.lead_id, JSON.stringify({ venta_id: ventaId, monto: m })),
+  ]);
+  return json({ ok: true, mensaje: m >= falta ? "Pago guardado: venta pagada completa." : "Pago guardado." });
+}
+
+// Corregir un error: borrar un pago o una venta completa (con sus pagos). Queda en la historia.
+async function torreBorrar(env: Env, que: "venta" | "pago", id: number): Promise<Response> {
+  if (que === "pago") {
+    const p = await env.DB.prepare("SELECT v.lead_id, p.monto FROM pagos p JOIN ventas v ON v.id = p.venta_id WHERE p.id = ?")
+      .bind(id).first<{ lead_id: number; monto: number }>();
+    if (!p) return json({ ok: false, mensaje: "Ese pago ya no existe." }, 404);
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM pagos WHERE id = ?").bind(id),
+      env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, 'pago_borrado', ?)")
+        .bind(p.lead_id, JSON.stringify({ pago_id: id, monto: p.monto })),
+    ]);
+    return json({ ok: true, mensaje: "Pago borrado." });
+  }
+  const v = await env.DB.prepare("SELECT lead_id, total FROM ventas WHERE id = ?").bind(id).first<{ lead_id: number; total: number }>();
+  if (!v) return json({ ok: false, mensaje: "Esa venta ya no existe." }, 404);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM pagos WHERE venta_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM ventas WHERE id = ?").bind(id),
+    env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, 'venta_borrada', ?)")
+      .bind(v.lead_id, JSON.stringify({ venta_id: id, total: v.total })),
+  ]);
+  return json({ ok: true, mensaje: "Venta borrada." });
+}
+
+// ---------- /torre/api/tablero : el embudo en columnas (v1.3) ----------
+// Cada lead cae en una columna según su estado. Curiosos junta las temperaturas y Fuera junta las salidas.
+const COLUMNAS: Record<string, string[]> = {
+  curiosos: ["nuevo", "curioso", "tibio", "caliente"],
+  calificados: ["calificado"],
+  agendo: ["agendo"],
+  seguimiento: ["seguimiento"],
+  compro: ["comprador"],
+  fuera: ["no_asistio", "no_calificado", "baja"],
+};
+function columnaDe(status: string): string {
+  for (const [col, estados] of Object.entries(COLUMNAS)) if (estados.includes(status)) return col;
+  return "curiosos";
+}
+interface FilaTablero {
+  id: number; channel: string; name: string | null; status: string; source: string | null;
+  created_at: string; last_seen: string; ult_msg: string | null; ult_rol: string | null;
+  resultado: string | null; resultado_at: string | null; cita: string | null; vendido: number; cobrado: number;
+}
+async function torreTablero(env: Env): Promise<Response> {
+  const tz = zonaHoraria(env);
+  const rs = await env.DB.prepare(
+    `SELECT l.id, l.channel, l.name, l.status, l.source, l.created_at, l.last_seen,
+            (SELECT content FROM messages m WHERE m.lead_id = l.id ORDER BY m.id DESC LIMIT 1) AS ult_msg,
+            (SELECT role FROM messages m WHERE m.lead_id = l.id ORDER BY m.id DESC LIMIT 1) AS ult_rol,
+            (SELECT payload FROM events e WHERE e.lead_id = l.id AND e.type = 'resultado_llamada' ORDER BY e.id DESC LIMIT 1) AS resultado,
+            (SELECT created_at FROM events e WHERE e.lead_id = l.id AND e.type = 'resultado_llamada' ORDER BY e.id DESC LIMIT 1) AS resultado_at,
+            (SELECT payload FROM events e WHERE e.lead_id = l.id AND e.type = 'cita' ORDER BY e.id DESC LIMIT 1) AS cita,
+            (SELECT COALESCE(SUM(v.total), 0) FROM ventas v WHERE v.lead_id = l.id) AS vendido,
+            (SELECT COALESCE(SUM(p.monto), 0) FROM pagos p JOIN ventas v ON v.id = p.venta_id WHERE v.lead_id = l.id) AS cobrado
+     FROM leads l ORDER BY l.last_seen DESC LIMIT 800`
+  ).all<FilaTablero>();
+  const filas = rs.results ?? [];
+  const columnas: Record<string, Record<string, unknown>[]> = {};
+  for (const c of Object.keys(COLUMNAS)) columnas[c] = [];
+  const ahora = Date.now();
+  for (const f of filas) {
+    const res = leerJson<{ resultado?: string; nota?: string }>(f.resultado);
+    const cita = leerJson<Cita>(f.cita);
+    const nota = String(res?.nota || "").replace(/\s+/g, " ").slice(0, 70);
+    const seg = f.status === "seguimiento" && res?.resultado === "seguimiento" && res.nota && f.resultado_at ? pasoDelPlan(f.resultado_at, tz) : null;
+    columnas[columnaDe(f.status)].push({
+      id: f.id, channel: f.channel, name: f.name, status: f.status, source: f.source, last_seen: f.last_seen,
+      ult_msg: String(f.ult_msg || "").replace(/\s+/g, " ").slice(0, 120), ult_rol: f.ult_rol,
+      cita: citaLegible(cita, tz), cita_pasada: !!(cita?.inicio && Date.parse(cita.inicio) < ahora),
+      nota, seg, vendido: f.vendido, cobrado: f.cobrado,
+    });
+  }
+  return json({ ok: true, columnas, total: filas.length, moneda: moneda(env) });
+}
+
+// ---------- /torre/api/hoy : lo que tienes que hacer hoy (v1.3) ----------
+// Se arma cada vez que abres la pestaña (no hay que programar nada). Solo avisa: tú decides.
+// De paso corrige los WhatsApp que llegaron sin indicativo cuando no hay duda.
+type Accion =
+  | { tipo: "ficha"; texto: string; lead: number }
+  | { tipo: "whatsapp"; texto: string; url: string }
+  | { tipo: "telefono"; texto: string; lead: number; telefono?: string };
+interface Pendiente {
+  tipo: string; nivel: "alto" | "medio" | "bajo"; titulo: string; detalle?: string;
+  lead: { id: number; name: string | null; status: string }; acciones: Accion[];
+}
+interface LeadHoy { id: number; name: string | null; phone: string | null; status: string; created_at: string; last_seen: string }
+
+async function torreHoy(env: Env): Promise<Response> {
+  const tz = zonaHoraria(env);
+  const pais = paisTelefono(env);
+  const negocio = env.BUSINESS_NAME || "Mi Negocio";
+  const ahora = new Date();
+  const hoy = diaLocal(ahora, tz);
+
+  // 1) Teléfonos: corrige solos los que no tienen duda; los demás quedan para tu toque.
+  const tels = await corregirTelefonos(env);
+
+  const db = env.DB;
+  const rs = await db.batch([
+    // Leads que pueden tener algo pendiente.
+    db.prepare(
+      `SELECT id, name, phone, status, created_at, last_seen FROM leads
+       WHERE status IN ('calificado','agendo','seguimiento','no_asistio') ORDER BY last_seen DESC LIMIT 400`
+    ),
+    // La última cita de cada lead (agendadas en los últimos 90 días).
+    db.prepare(
+      `SELECT e.lead_id, e.payload FROM events e
+       WHERE e.type = 'cita' AND e.created_at >= datetime('now','-90 days')
+         AND e.id = (SELECT MAX(id) FROM events x WHERE x.lead_id = e.lead_id AND x.type = 'cita')`
+    ),
+    // El último resultado de llamada de cada lead.
+    db.prepare(
+      `SELECT e.lead_id, e.payload, e.created_at FROM events e
+       WHERE e.type = 'resultado_llamada'
+         AND e.id = (SELECT MAX(id) FROM events x WHERE x.lead_id = e.lead_id AND x.type = 'resultado_llamada')`
+    ),
+    // Cuándo pasó cada uno a «calificado» por última vez.
+    db.prepare("SELECT lead_id, MAX(created_at) AS at FROM events WHERE type = 'estado: calificado' GROUP BY lead_id"),
+    // Ventas con saldo pendiente.
+    db.prepare(
+      `SELECT v.id, v.lead_id, v.total, v.cuotas, v.created_at, l.name, l.phone, l.status,
+              COALESCE((SELECT SUM(monto) FROM pagos p WHERE p.venta_id = v.id), 0) AS pagado,
+              (SELECT COUNT(*) FROM pagos p WHERE p.venta_id = v.id) AS n_pagos,
+              COALESCE((SELECT MAX(created_at) FROM pagos p WHERE p.venta_id = v.id), v.created_at) AS ultimo
+       FROM ventas v JOIN leads l ON l.id = v.lead_id`
+    ),
+    // Leads nuevos de las últimas 24 horas.
+    db.prepare(
+      "SELECT id, name, status, source, created_at FROM leads WHERE created_at >= datetime('now','-1 day') ORDER BY id DESC LIMIT 50"
+    ),
+    // Teléfonos corregidos en la última semana.
+    db.prepare(
+      `SELECT e.lead_id, e.payload, e.created_at, l.name FROM events e JOIN leads l ON l.id = e.lead_id
+       WHERE e.type = 'telefono_corregido' AND e.created_at >= datetime('now','-7 days') ORDER BY e.id DESC LIMIT 30`
+    ),
+  ]);
+  const leads = (rs[0].results ?? []) as LeadHoy[];
+  const citas = new Map(((rs[1].results ?? []) as { lead_id: number; payload: string }[]).map((r) => [r.lead_id, leerJson<Cita>(r.payload)]));
+  const resultados = new Map(((rs[2].results ?? []) as { lead_id: number; payload: string; created_at: string }[])
+    .map((r) => [r.lead_id, { ...(leerJson<{ resultado?: string; nota?: string }>(r.payload) ?? {}), at: r.created_at }]));
+  const calificadoEn = new Map(((rs[3].results ?? []) as { lead_id: number; at: string }[]).map((r) => [r.lead_id, r.at]));
+
+  const wa = (phone: string | null, name: string | null): Accion[] => {
+    const tel = normalizarTelefono(phone, pais);
+    const n = primerNombre(name);
+    const url = linkWhatsApp(tel, "Hola" + (n ? " " + n : "") + ", te escribo de " + negocio + ".");
+    return url ? [{ tipo: "whatsapp", texto: "Escribirle por WhatsApp", url }] : [];
+  };
+  const ficha = (id: number): Accion => ({ tipo: "ficha", texto: "Abrir ficha", lead: id });
+  const quien = (l: { id: number; name: string | null; status: string }) => ({ id: l.id, name: l.name, status: l.status });
+  const dias = (s: string) => diasEntre(deSqlite(s), ahora, tz);
+  const plural = (n: number, uno: string, varios: string) => n + " " + (n === 1 ? uno : varios);
+
+  // 2) La agenda de hoy: citas cuya fecha cae hoy en TU zona horaria.
+  const agenda: Record<string, unknown>[] = [];
+  const pendientes: Pendiente[] = [];
+  const porId = new Map(leads.map((l) => [l.id, l]));
+  for (const [leadId, c] of citas) {
+    if (!c?.inicio) continue;
+    const l = porId.get(leadId);
+    if (!l || diaLocal(new Date(c.inicio), tz) !== hoy) continue;
+    agenda.push({
+      lead: quien(l), hora: horaLocal(c.inicio, tz), inicio: c.inicio, pasada: Date.parse(c.inicio) < ahora.getTime(),
+      acciones: [...wa(l.phone, l.name), ficha(l.id)],
+    });
+  }
+  agenda.sort((a, b) => String(a.inicio).localeCompare(String(b.inicio)));
+
+  // 3) Lo que se está cayendo.
+  for (const l of leads) {
+    const c = citas.get(l.id);
+    const r = resultados.get(l.id);
+    if (l.status === "agendo") {
+      if (c?.inicio) {
+        const t = Date.parse(c.inicio);
+        // La cita ya pasó (hace más de 1 hora, en las últimas 2 semanas) y no marcaste qué pasó.
+        if (t < ahora.getTime() - 3600000 && t > ahora.getTime() - 14 * 86400000) {
+          pendientes.push({
+            tipo: "cita_sin_resultado", nivel: "alto", lead: quien(l),
+            titulo: (l.name || "(sin nombre)") + ": la cita fue el " + fechaLegible(c.inicio, tz) + " y no marcaste qué pasó",
+            detalle: "Abre la ficha y toca Compró, Seguimiento, No calificado o No asistió. Si queda en seguimiento, te arma el plan de 6 toques.",
+            acciones: [ficha(l.id)],
+          });
+        }
+      } else if (!c && dias(l.last_seen) >= 1) {
+        pendientes.push({
+          tipo: "agendo_sin_cita", nivel: "medio", lead: quien(l),
+          titulo: (l.name || "(sin nombre)") + " está en Agendó pero no sé cuándo es la cita",
+          detalle: "Confírmale el día y la hora por WhatsApp. Si usas una agenda (cal.com), mándale la fecha al CRM para verla aquí.",
+          acciones: [...wa(l.phone, l.name), ficha(l.id)],
+        });
+      }
+    }
+    if (l.status === "calificado") {
+      const desde = calificadoEn.get(l.id) || l.last_seen;
+      const n = dias(desde);
+      if (n >= 2 && n <= 30) {
+        pendientes.push({
+          tipo: "calificado_sin_cita", nivel: "alto", lead: quien(l),
+          titulo: (l.name || "(sin nombre)") + " calificó hace " + plural(n, "día", "días") + " y no ha agendado",
+          detalle: "Es de los que sí pueden comprar. Escríbele hoy con el link de tu agenda.",
+          acciones: [...wa(l.phone, l.name), ficha(l.id)],
+        });
+      }
+    }
+    if (l.status === "no_asistio") {
+      const desde = r?.resultado === "no_asistio" ? r.at : l.last_seen;
+      const n = dias(desde);
+      if (n <= 14) {
+        pendientes.push({
+          tipo: "no_asistio", nivel: n <= 3 ? "alto" : "medio", lead: quien(l),
+          titulo: (l.name || "(sin nombre)") + " no entró a la llamada" + (n === 0 ? " de hoy" : n === 1 ? " de ayer" : " (hace " + n + " días)"),
+          detalle: "Escríbele sin regaño para reagendar: la mitad de los que no asisten sí quieren la llamada.",
+          acciones: [...wa(l.phone, l.name), ficha(l.id)],
+        });
+      }
+    }
+    if (l.status === "seguimiento") {
+      if (!r || r.resultado !== "seguimiento" || !r.nota) {
+        pendientes.push({
+          tipo: "seguimiento_sin_nota", nivel: "medio", lead: quien(l),
+          titulo: (l.name || "(sin nombre)") + " está en Seguimiento sin nota",
+          detalle: "Sin la nota de la llamada no hay plan. Abre la ficha, toca Seguimiento y cuenta qué pasó.",
+          acciones: [ficha(l.id)],
+        });
+      } else {
+        const p = pasoDelPlan(r.at, tz, ahora);
+        if (p.estado === "hoy") {
+          pendientes.push({
+            tipo: "seguimiento_hoy", nivel: "alto", lead: quien(l),
+            titulo: (l.name || "(sin nombre)") + ": hoy le toca el mensaje " + p.n + " de " + p.de + " · " + p.t,
+            detalle: p.d + (r.nota ? " Tu nota: «" + String(r.nota).replace(/\s+/g, " ").slice(0, 140) + (String(r.nota).length > 140 ? "…" : "") + "»" : ""),
+            acciones: [...wa(l.phone, l.name), ficha(l.id)],
+          });
+        } else if (p.estado === "terminado" && p.dias <= 30) {
+          pendientes.push({
+            tipo: "seguimiento_terminado", nivel: "bajo", lead: quien(l),
+            titulo: (l.name || "(sin nombre)") + " terminó el plan de 6 toques sin comprar",
+            detalle: "Decide: si respondió y sigue interesado, renueva el seguimiento con una nota nueva; si no, muévelo a Fuera en el tablero.",
+            acciones: [ficha(l.id)],
+          });
+        }
+      }
+    }
+  }
+
+  // Cobros: ventas con saldo y más de 30 días sin pago.
+  for (const v of (rs[4].results ?? []) as { id: number; lead_id: number; total: number; cuotas: number; name: string | null; phone: string | null; status: string; pagado: number; n_pagos: number; ultimo: string }[]) {
+    const falta = Math.round((v.total - v.pagado) * 100) / 100;
+    const n = dias(v.ultimo);
+    if (falta <= 0 || n < 30) continue;
+    pendientes.push({
+      tipo: "por_cobrar", nivel: "medio", lead: { id: v.lead_id, name: v.name, status: v.status },
+      titulo: (v.name || "(sin nombre)") + " te debe " + dinero(env, falta),
+      detalle: (v.cuotas > 1 ? "Lleva " + v.n_pagos + " de " + v.cuotas + " cuotas. " : "") + "El último pago fue hace " + plural(n, "día", "días") + ".",
+      acciones: [...wa(v.phone, v.name), ficha(v.lead_id)],
+    });
+  }
+
+  // Teléfonos que necesitan tu toque (eliges el país o escribes el número).
+  const importantes = ["calificado", "agendo", "seguimiento", "comprador"];
+  for (const t of tels.dudosos) {
+    pendientes.push({
+      tipo: "telefono", nivel: importantes.includes(t.status) ? "alto" : "medio", lead: { id: t.lead, name: t.nombre, status: t.status },
+      titulo: (t.nombre || "(sin nombre)") + " escribió " + t.antes + ": ¿de qué país es?",
+      detalle: "Así no le llega ningún WhatsApp. " + t.motivo.charAt(0).toUpperCase() + t.motivo.slice(1) + ". Toca el país correcto o escribe el número completo.",
+      acciones: [...(t.opciones || []).map((o): Accion => ({ tipo: "telefono", texto: o.pais + " " + o.telefono, lead: t.lead, telefono: o.telefono })), { tipo: "telefono", texto: "Guardar el que escribí", lead: t.lead }],
+    });
+  }
+  for (const t of tels.invalidos) {
+    pendientes.push({
+      tipo: "telefono", nivel: importantes.includes(t.status) ? "alto" : "medio", lead: { id: t.lead, name: t.nombre, status: t.status },
+      titulo: (t.nombre || "(sin nombre)") + " escribió " + t.antes + " y ese número no sirve",
+      detalle: t.motivo.charAt(0).toUpperCase() + t.motivo.slice(1) + ". Pídeselo de nuevo (por correo, si lo dejó) y escríbelo aquí con el indicativo.",
+      acciones: [{ tipo: "telefono", texto: "Guardar el que escribí", lead: t.lead }, ficha(t.lead)],
+    });
+  }
+  const ORDEN = { alto: 0, medio: 1, bajo: 2 };
+  pendientes.sort((a, b) => ORDEN[a.nivel] - ORDEN[b.nivel]);
+
+  const corregidos = ((rs[6].results ?? []) as { lead_id: number; payload: string; created_at: string; name: string | null }[]).map((r) => {
+    const p = leerJson<{ antes?: string; despues?: string; motivo?: string; por?: string }>(r.payload) ?? {};
+    return { lead: r.lead_id, nombre: r.name, antes: p.antes || "", despues: p.despues || "", motivo: p.motivo || "", por: p.por || "", cuando: r.created_at };
+  });
+
+  return json({
+    ok: true,
+    hora: horaLocal(ahora.toISOString(), tz),
+    fecha: fechaCorta(ahora, tz),
+    agenda,
+    pendientes: pendientes.slice(0, 120),
+    n_pendientes: pendientes.length,
+    telefonos: { corregidos },
+    nuevos: rs[5].results ?? [],
+  });
 }
 
 // ---------- /torre/api/lead/:id/resultado : qué pasó en la llamada ----------
@@ -255,7 +718,9 @@ async function torreResultado(request: Request, env: Env, id: number): Promise<R
     .run();
   const mensaje = resultado === "seguimiento"
     ? (nota ? "Guardado. Abajo tienes el plan de seguimiento con las fechas de cada toque." : "Guardado. Escribe una nota con lo que pasó: es la guía de tu seguimiento.")
-    : "Guardado.";
+    : resultado === "comprador"
+      ? "Guardado. Registra la venta abajo (precio, comisiones y cuotas) para llevar la cuenta de lo que te falta cobrar."
+      : "Guardado.";
   return json({ ok: true, mensaje });
 }
 
@@ -323,6 +788,8 @@ function torreHtml(env: Env): string {
   const colorOscuro = haciaNegro(color, 0.18);
   const tz = zonaHoraria(env);
   const negocioJs = JSON.stringify(env.BUSINESS_NAME || "Mi Negocio").replace(/</g, "\\u003c");
+  const planJs = JSON.stringify(PLAN).replace(/</g, "\\u003c");
+  const mon = moneda(env);
 
   return `<!DOCTYPE html>
 <html lang="es">
@@ -495,7 +962,133 @@ function torreHtml(env: Env): string {
   #tt .b{font-family:'JetBrains Mono',monospace;font-weight:600;}
   #tt .m{color:var(--muted);}
   .bar-hit:hover .bar{opacity:0.72;}
-  @media (max-width:900px){ .tiles{grid-template-columns:repeat(2,1fr);} .grid,.grid2{grid-template-columns:1fr;} }
+  /* ---------- v1.3: menú lateral + pestañas (Hoy · Resumen · Tablero) ---------- */
+  .app{display:grid;grid-template-columns:222px minmax(0,1fr);min-height:100vh;}
+  .side{background:var(--card2);border-right:1px solid var(--line);padding:18px 14px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh;align-self:start;z-index:30;}
+  .side .brand{margin:0 0 16px;padding:4px 6px;}
+  .nav{display:flex;flex-direction:column;gap:3px;}
+  .nav button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:10px 12px;border-radius:10px;border:1px solid transparent;background:none;color:var(--ink2);font-family:'Archivo',sans-serif;font-size:13.5px;font-weight:600;cursor:pointer;position:relative;}
+  .nav button:hover{background:rgba(255,255,255,0.04);color:var(--ink);}
+  .nav button.on{background:var(--gold-soft);border-color:rgba(var(--gold-rgb),0.3);color:var(--ink);}
+  .nav .ic{width:20px;text-align:center;font-size:15px;}
+  .nav .badge{margin-left:auto;font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(224,122,122,0.18);color:#f0a3a3;}
+  .side .sfoot{margin-top:auto;display:flex;flex-direction:column;gap:6px;text-align:left;letter-spacing:0;font-family:'Archivo',sans-serif;}
+  .side .sfoot .btn{width:100%;padding:9px 13px;font-size:13px;}
+  .main{min-width:0;padding:22px 22px 70px;max-width:1240px;}
+  .head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;}
+  .head h2{margin:0;font-size:19px;font-weight:800;}
+  .head p{margin:4px 0 0;font-size:12.5px;color:var(--muted);max-width:72ch;line-height:1.5;}
+  .head .info{font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--muted);}
+  .tiles.ventas .tile::before{background:linear-gradient(90deg,#7fc48f,transparent);}
+  .tiles.ventas .v{font-size:28px;}
+  /* ---------- tablero ---------- */
+  .board{display:grid;grid-auto-flow:column;grid-auto-columns:252px;gap:12px;overflow-x:auto;padding-bottom:14px;scroll-snap-type:x proximity;}
+  .col{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:14px;display:flex;flex-direction:column;max-height:calc(100vh - 150px);scroll-snap-align:start;min-width:0;}
+  .col.over{border-color:var(--gold);box-shadow:0 0 0 1px var(--gold) inset;}
+  .colh{padding:12px 12px 10px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;}
+  .colh .nm{font-size:12.5px;font-weight:800;letter-spacing:0.02em;}
+  .colh .ct{margin-left:auto;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;}
+  .colh .dot{width:8px;height:8px;border-radius:50%;background:var(--c,var(--muted));}
+  .col .hint{padding:8px 12px;font-size:11px;color:var(--muted);line-height:1.35;border-bottom:1px solid var(--line);}
+  .cards{padding:8px;display:flex;flex-direction:column;gap:8px;overflow-y:auto;overflow-x:hidden;min-height:80px;flex:1;}
+  .board,.cards,.drawer,.sheet{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,0.18) transparent;}
+  .cards .vacio{font-size:12px;color:var(--muted);text-align:center;padding:18px 6px;}
+  .tcard{background:#16161a;border:1px solid rgba(255,255,255,0.1);border-radius:11px;padding:10px 11px;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none;}
+  .tcard:hover{border-color:rgba(var(--gold-rgb),0.35);}
+  .tcard:active{cursor:grabbing;}
+  .tcard.drag{opacity:0.35;}
+  .tcard .t{display:flex;align-items:center;gap:6px;}
+  .tcard .n{font-weight:700;font-size:13.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .tcard .h{margin-top:5px;font-size:12px;color:var(--ink2);line-height:1.35;overflow-wrap:anywhere;}
+  .tcard .h.hoy{color:var(--gold);}
+  .tcard .f{margin-top:7px;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);}
+  .tcard .f .chip{font-size:10.5px;padding:2px 8px 3px;}
+  .tcard .f .tm{margin-left:auto;white-space:nowrap;}
+  .tghost{position:fixed;pointer-events:none;z-index:60;opacity:0.95;transform:rotate(-2deg);box-shadow:0 14px 34px rgba(0,0,0,0.55);}
+  /* ---------- Hoy ---------- */
+  .hoy{display:grid;gap:20px;}
+  .hoy .bloque h3{margin:0 0 9px;font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--gold);font-weight:500;}
+  .hgrupo{margin-bottom:12px;} .hg{font-size:13px;color:var(--ink2);font-weight:700;margin:6px 0;}
+  .hitem{display:grid;gap:5px;padding:11px 13px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(180deg,var(--card),var(--card2));margin-bottom:8px;}
+  .hitem.alto{border-color:rgba(var(--gold-rgb),0.55);}
+  .hitem .htt{font-weight:700;font-size:14px;line-height:1.4;}
+  .hitem .hdt{color:var(--ink2);font-size:13px;line-height:1.5;}
+  .hitem .acc,.hcita .acc{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;align-items:center;}
+  .btn.mini{padding:6px 11px;font-size:12.5px;white-space:nowrap;}
+  .btn.wa{background:#25D366;color:#06260f;}
+  .hinp{background:#0d0d10;border:1px solid rgba(255,255,255,0.14);color:var(--ink);border-radius:9px;padding:7px 10px;font-size:13px;min-width:180px;font-family:'JetBrains Mono',monospace;outline:none;}
+  .hinp:focus{border-color:rgba(var(--gold-rgb),0.6);}
+  .hagenda{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));gap:10px;}
+  .hcita{display:flex;gap:12px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(180deg,var(--card),var(--card2));}
+  .hcita.pasada{opacity:.6;}
+  .hcita .hora{font-family:'JetBrains Mono',monospace;font-size:15px;color:var(--gold);font-weight:600;white-space:nowrap;}
+  .hcita .hqn{display:grid;gap:4px;min-width:0;}
+  .hcita .hn{font-weight:700;font-size:14.5px;}
+  .hlead{cursor:pointer;}
+  .chip.nv-alto{color:var(--gold);border-color:rgba(var(--gold-rgb),0.5);background:var(--gold-soft);}
+  .chip.nv-medio{color:var(--ink2);border-color:var(--line);background:none;}
+  .chip.nv-bajo{color:var(--muted);border-color:var(--line);background:none;}
+  .htiles{grid-template-columns:repeat(3,1fr);margin:0;}
+  /* ---------- ventas y cobros (ficha) ---------- */
+  .venta{background:rgba(127,196,143,0.06);border:1px solid rgba(127,196,143,0.28);border-radius:12px;padding:13px 14px;margin:8px 0 10px;}
+  .venta-h{display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:700;font-size:13.5px;margin-bottom:10px;flex-wrap:wrap;}
+  .venta-nums{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px;}
+  .venta-nums .k{font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:0.1em;text-transform:uppercase;color:var(--muted);margin-bottom:3px;}
+  .venta-nums .v{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;}
+  .venta-nums .v.gold{color:var(--gold);}
+  .barra{height:8px;border-radius:4px;background:rgba(255,255,255,0.07);overflow:hidden;}
+  .barra .relleno{height:100%;background:#7fc48f;border-radius:4px;}
+  .venta-sub{font-size:12.5px;color:var(--ink2);margin:7px 0 4px;}
+  .pago{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.05);font-size:13px;}
+  .pago .t{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--muted);min-width:56px;}
+  .pago .m{flex:1;font-variant-numeric:tabular-nums;}
+  .mini{background:none;border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:4px 9px;font-size:11.5px;cursor:pointer;font-family:'Archivo',sans-serif;}
+  .mini:hover{color:var(--ink);border-color:rgba(248,113,113,0.5);}
+  .mini.confirmar{color:#f87171;border-color:rgba(248,113,113,0.6);}
+  .campo input,.campo select{display:block;width:100%;margin-top:4px;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:#0d0d10;color:var(--ink);font-family:'Archivo',sans-serif;font-size:15px;outline:none;}
+  .campo input:focus,.campo select:focus{border-color:rgba(var(--gold-rgb),0.6);}
+  .campos2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+  .resumen{font-size:13px;color:var(--ink);margin:2px 0 12px;line-height:1.5;}
+  .pago-form{display:flex;gap:8px;margin-top:10px;}
+  .pago-form input{flex:1;min-width:0;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:#0d0d10;color:var(--ink);font-family:'Archivo',sans-serif;font-size:14px;outline:none;}
+  .pago-form .btn{padding:9px 14px;font-size:13px;white-space:nowrap;}
+  /* teléfono por confirmar (ficha) */
+  .tel-fix{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+  .tel-fix .hinp{flex:1;min-width:150px;}
+  /* ---------- aviso flotante (con «Deshacer») + hoja (mini formulario al soltar una tarjeta) ---------- */
+  .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#1a1a1f;border:1px solid rgba(var(--gold-rgb),0.4);color:var(--ink);padding:12px 14px;border-radius:12px;font-size:13px;z-index:70;display:flex;align-items:center;gap:12px;max-width:min(92vw,560px);box-shadow:0 14px 34px rgba(0,0,0,0.5);line-height:1.4;}
+  .toast button{background:none;border:none;color:var(--gold);font-weight:700;cursor:pointer;font-size:13px;font-family:'Archivo',sans-serif;white-space:nowrap;}
+  .sheet-bg{position:fixed;inset:0;background:rgba(5,5,7,0.6);backdrop-filter:blur(3px);z-index:80;}
+  .sheet{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(92vw,440px);max-height:90vh;overflow-y:auto;background:#0f0f12;border:1px solid rgba(var(--gold-rgb),0.3);border-radius:16px;padding:20px;z-index:81;}
+  .sheet h3{margin:0 0 6px;font-size:15.5px;}
+  .sheet p{margin:0 0 12px;font-size:12.5px;color:var(--muted);line-height:1.5;}
+  .sheet textarea{width:100%;min-height:90px;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:#0d0d10;color:var(--ink);font-family:'Archivo',sans-serif;font-size:14px;resize:vertical;outline:none;}
+  .sheet textarea:focus{border-color:rgba(var(--gold-rgb),0.6);}
+  .sheet .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap;}
+  .sheet .opts{display:flex;flex-direction:column;gap:6px;}
+  .sheet .opts .btn{justify-content:flex-start;}
+  @media (max-width:900px){ .tiles{grid-template-columns:repeat(2,1fr);} .grid,.grid2{grid-template-columns:1fr;} .htiles{grid-template-columns:repeat(3,1fr);} }
+  /* Celular: el menú baja al pie de la pantalla y el tablero se desliza columna por columna. */
+  @media (max-width:760px){
+    html,body{overflow-x:hidden;}
+    .app{grid-template-columns:1fr;min-height:0;}
+    .side{position:fixed;left:0;right:0;bottom:0;top:auto;height:auto;flex-direction:row;align-items:center;gap:0;padding:6px 4px calc(6px + env(safe-area-inset-bottom,0px));border-right:none;border-top:1px solid var(--line);}
+    .side .brand{display:none;}
+    .nav{flex-direction:row;flex:1;justify-content:space-around;}
+    .nav button{flex-direction:column;gap:3px;padding:6px 4px;font-size:10px;width:auto;}
+    .nav .badge{margin-left:0;position:absolute;top:-2px;right:-2px;}
+    .side .sfoot{margin:0;flex-direction:row;gap:4px;}
+    .side .sfoot .btn{width:auto;padding:8px 10px;font-size:12px;}
+    .side .sfoot .lb{display:none;}
+    .main{padding:14px 12px 96px;}
+    .board{grid-auto-columns:84vw;}
+    .col{max-height:calc(100vh - 210px);}
+    .tile .v{font-size:26px;}
+    .tiles.ventas .v{font-size:22px;}
+    .htiles .tile{padding:12px 12px 10px;}
+    table th:nth-child(2),table td:nth-child(2),table th:nth-child(4),table td:nth-child(4){display:none;}
+    .filters select,.filters input{font-size:16px;}
+  }
 </style>
 </head>
 <body>
@@ -540,25 +1133,62 @@ function torreHtml(env: Env): string {
 </div>
 
 <!-- PANEL -->
-<div id="app" class="wrap" hidden>
-  <div class="top">
+<div id="app" class="app" hidden>
+  <aside class="side">
     <div class="brand">
       <div class="logo">T</div>
       <div>
         <h1>Torre de Control</h1>
-        <div class="sub">${negocio} · CRM en vivo</div>
+        <div class="sub">${negocio}</div>
       </div>
     </div>
-    <button id="btnNuevo" class="btn" type="button">＋ Agregar lead</button>
-    <button id="btnRefresh" class="btn ghost" type="button">↻ Actualizar</button>
-    <button id="btnLogout" class="btn ghost" type="button">Salir</button>
-  </div>
+    <nav class="nav" id="nav">
+      <button type="button" data-tab="hoy"><span class="ic">☀️</span><span>Hoy</span><span class="badge" id="badgeHoy" hidden>0</span></button>
+      <button type="button" data-tab="resumen"><span class="ic">📊</span><span>Resumen</span></button>
+      <button type="button" data-tab="tablero"><span class="ic">🗂️</span><span>Tablero</span></button>
+    </nav>
+    <div class="sfoot">
+      <button id="btnNuevo" class="btn" type="button"><span>＋</span><span class="lb">Agregar lead</span></button>
+      <button id="btnRefresh" class="btn ghost" type="button"><span>↻</span><span class="lb">Actualizar</span></button>
+      <button id="btnLogout" class="btn ghost" type="button">Salir</button>
+    </div>
+  </aside>
 
+  <main class="main">
+  <!-- HOY (v1.3): lo que tienes que hacer hoy -->
+  <section class="tab" id="tab-hoy" hidden>
+    <div class="head">
+      <div><h2>Hoy</h2><p>Tus citas de hoy, a quién le toca mensaje de seguimiento, lo que se está cayendo y los WhatsApp por confirmar. Se arma cada vez que entras: solo te avisa, tú decides.</p></div>
+      <span class="info" id="hoyInfo"></span>
+    </div>
+    <div class="hoy" id="hoyRoot"><div class="empty">Cargando…</div></div>
+  </section>
+
+  <!-- TABLERO (v1.3): el embudo en columnas -->
+  <section class="tab" id="tab-tablero" hidden>
+    <div class="head">
+      <div><h2>Tablero</h2><p>Arrastra cada tarjeta a la columna donde va (con el dedo: déjala quieta un instante y arrástrala). Tócala para abrir su ficha.</p></div>
+      <span class="info" id="tableroInfo"></span>
+    </div>
+    <div class="board" id="board"><div class="empty">Cargando…</div></div>
+  </section>
+
+  <!-- RESUMEN: números, gráficas y la lista de leads -->
+  <section class="tab" id="tab-resumen" hidden>
+  <div class="head">
+    <div><h2>Resumen</h2><p>Cuántos leads te llegan, de dónde vienen, en qué etapa van y cuánto has vendido.</p></div>
+  </div>
   <div class="tiles">
     <div class="tile"><div class="k">Total de leads</div><div class="v" id="tTotal">—</div><div class="s">en toda la base</div></div>
     <div class="tile"><div class="k">Hoy</div><div class="v" id="tHoy">—</div><div class="s">nuevos hoy</div></div>
     <div class="tile"><div class="k">Últimos 7 días</div><div class="v" id="tSemana">—</div><div class="s">nuevos esta semana</div></div>
     <div class="tile"><div class="k">Compradores</div><div class="v" id="tComp">—</div><div class="s">estado «comprador»</div></div>
+  </div>
+  <div class="tiles ventas">
+    <div class="tile"><div class="k">Vendido</div><div class="v" id="tVendido">—</div><div class="s" id="tVentasN">ventas registradas</div></div>
+    <div class="tile"><div class="k">Te queda</div><div class="v" id="tNeto">—</div><div class="s">después de comisiones</div></div>
+    <div class="tile"><div class="k">Cobrado</div><div class="v" id="tCobrado">—</div><div class="s">lo que ya entró</div></div>
+    <div class="tile"><div class="k">Por cobrar</div><div class="v" id="tPorCobrar">—</div><div class="s">cuotas pendientes</div></div>
   </div>
 
   <div class="grid">
@@ -618,7 +1248,10 @@ function torreHtml(env: Env): string {
     </div>
   </div>
 
+  </section>
+
   <div class="foot">Hecho con <b>Imperio CRM</b> · tu CRM propio, sin mensualidades · Nómadas Millonarios</div>
+  </main>
 </div>
 
 <!-- AGREGAR LEAD A MANO -->
@@ -641,6 +1274,9 @@ function torreHtml(env: Env): string {
 <div id="drawerBg" class="drawer-bg" hidden></div>
 <div id="drawer" class="drawer" hidden></div>
 <div id="tt" hidden></div>
+<div id="toast" class="toast" hidden><span id="toastTxt"></span><button type="button" id="toastUndo">Deshacer</button></div>
+<div id="sheetBg" class="sheet-bg" hidden></div>
+<div id="sheet" class="sheet" hidden></div>
 
 <script>
 (function(){
@@ -656,20 +1292,27 @@ function torreHtml(env: Env): string {
     { v: 'no_calificado', t: '❌ No calificado' },
     { v: 'no_asistio', t: '🚫 No asistió' }
   ];
-  /* Plan de seguimiento sugerido después de la llamada: 6 toques en 14 días, cada uno con un propósito.
-     (Con el agente de seguimiento del arsenal de Imperio estos mensajes salen solos; aquí los mandas tú.) */
-  var PLAN = [
-    { dia: 0,  t: 'Resumen y canal abierto', d: 'Recuérdale lo que quedó acordado o pendiente y dile que por aquí le resuelves cualquier duda.' },
-    { dia: 2,  t: 'La objeción de frente',   d: 'Responde su objeción principal con un argumento concreto y un caso parecido al suyo (con video si tienes).' },
-    { dia: 4,  t: 'Lo que le gustó',         d: 'Vuelve a lo que vio y le gustó, y aterrízalo: qué tendría funcionando en 30 días.' },
-    { dia: 7,  t: 'Su propia urgencia',      d: 'Usa la fecha o el dolor que mencionó. Pregunta de decisión: ¿ahora o después?' },
-    { dia: 10, t: 'Otra prueba',             d: 'Otro caso de éxito distinto. Pregúntale qué le falta para decidir.' },
-    { dia: 14, t: 'Cierre de ciclo',         d: 'Sin presión: si no es el momento, está bien; si sigue en pie, qué falta para destrabarlo.' }
-  ];
+  /* Plan de seguimiento después de la llamada (6 toques en 14 días): se define arriba en torre.ts (PLAN). */
+  var PLAN = ${planJs};
+  var MONEDA = '${mon}';
   var CANALES = {instagram:'IG',whatsapp:'WA',web:'WEB',manual:'MANUAL'};
   var page = 1, lastTotal = 0, LIMIT = 50;
 
   function $(id){ return document.getElementById(id); }
+  /* ---------- dinero ---------- */
+  /* es-CO: separa los miles con punto también en 4 cifras (1.200), igual que lo escribe la gente. */
+  function num(n){ return Number(n || 0).toLocaleString('es-CO', { maximumFractionDigits: 2 }); }
+  function dinero(n){ return MONEDA + ' ' + num(n); }
+  function r2(n){ return Math.round(n * 100) / 100; }
+  /* Entiende "2.000", "2000", "1,800", "666,67" y "666.67": un punto o una coma seguidos de 3 cifras son de miles. */
+  function leerMonto(txt){
+    var t = String(txt || '').replace(/[^0-9.,]/g, '');
+    if(!t) return NaN;
+    var ult = Math.max(t.lastIndexOf('.'), t.lastIndexOf(','));
+    if(ult === -1) return Number(t);
+    var ent = t.slice(0, ult).replace(/[.,]/g, ''), dec = t.slice(ult + 1);
+    return dec.length === 3 ? Number(ent + dec) : Number((ent || '0') + '.' + dec);
+  }
   function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
   function getKey(){ try{ return localStorage.getItem(KEY_LS) || ''; }catch(e){ return ''; } }
   function setKey(k){ try{ if(k) localStorage.setItem(KEY_LS,k); else localStorage.removeItem(KEY_LS); }catch(e){} }
@@ -687,6 +1330,19 @@ function torreHtml(env: Env): string {
       return r.json();
     });
   }
+  function post(path, body){ return api(path, { method: 'POST', body: body || {} }); }
+
+  /* ---------- aviso flotante (con «Deshacer») y hoja (mini formulario) ---------- */
+  var toastTimer = null, toastDeshacer = null;
+  function aviso(txt, deshacer){
+    $('toastTxt').textContent = txt; toastDeshacer = deshacer || null; $('toastUndo').hidden = !deshacer;
+    $('toast').hidden = false; clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ $('toast').hidden = true; }, deshacer ? 8000 : 5000);
+  }
+  $('toastUndo').addEventListener('click', function(){ var f = toastDeshacer; toastDeshacer = null; $('toast').hidden = true; if(f) f(); });
+  function hoja(html, listo){ var s = $('sheet'); s.innerHTML = html; s.hidden = false; $('sheetBg').hidden = false; if(listo) listo(s); }
+  function cerrarHoja(){ $('sheet').hidden = true; $('sheetBg').hidden = true; }
+  $('sheetBg').addEventListener('click', cerrarHoja);
 
   /* ---------- fechas (en TU zona horaria) ---------- */
   function parseUTC(s){ return new Date(String(s).replace(' ','T') + 'Z'); }
@@ -761,22 +1417,297 @@ function torreHtml(env: Env): string {
     entrar();
   });
   $('btnLogout').addEventListener('click', function(){ setKey(''); showLogin(''); });
-  $('btnRefresh').addEventListener('click', function(){ cargarStats(); cargarLeads(); });
+  $('btnRefresh').addEventListener('click', function(){ recargarTodo(); });
+
+  /* ---------- pestañas (v1.3): Hoy · Resumen · Tablero. El link guarda la pestaña (/torre#tablero). ---------- */
+  var TABS = ['hoy', 'resumen', 'tablero'];
+  var tabActual = 'hoy';
+  function irA(tab){
+    if(TABS.indexOf(tab) < 0) tab = 'hoy';
+    tabActual = tab;
+    var bs = $('nav').querySelectorAll('[data-tab]');
+    for(var i = 0; i < bs.length; i++) bs[i].classList.toggle('on', bs[i].getAttribute('data-tab') === tab);
+    TABS.forEach(function(t){ $('tab-' + t).hidden = (t !== tab); });
+    try { history.replaceState(null, '', '#' + tab); } catch(e){}
+    if(tab === 'hoy') cargarHoy();
+    if(tab === 'tablero') cargarTablero();
+    if(tab === 'resumen'){ cargarStats(); cargarLeads(); }
+    window.scrollTo(0, 0);
+  }
+  $('nav').addEventListener('click', function(e){ var b = e.target.closest('[data-tab]'); if(b) irA(b.getAttribute('data-tab')); });
+  /* Recarga lo que se ve (y lo demás queda listo para cuando cambies de pestaña). */
+  function recargarTodo(){
+    if(tabActual === 'hoy') cargarHoy();
+    if(tabActual === 'tablero') cargarTablero();
+    cargarStats(); cargarLeads();
+  }
 
   /* ---------- stats + gráficos ---------- */
   function cargarStats(){
     api('/torre/api/stats').then(function(d){
       if(!d.ok) return;
-      $('tTotal').textContent = d.total;
-      $('tHoy').textContent = d.hoy;
-      $('tSemana').textContent = d.semana;
-      $('tComp').textContent = d.compradores;
-      pintarDias(d.por_dia || []);
-      pintarEmbudo(d.por_estado || []);
-      pintarCanal(d.por_canal || []);
-      pintarOrigen(d.origenes || []);
+      pintarStats(d);
     }).catch(function(){});
   }
+  function pintarStats(d){
+    $('tTotal').textContent = d.total;
+    $('tHoy').textContent = d.hoy;
+    $('tSemana').textContent = d.semana;
+    $('tComp').textContent = d.compradores;
+    var v = d.ventas || {};
+    $('tVendido').textContent = num(v.total);
+    $('tVentasN').textContent = MONEDA + ' · ' + (v.n || 0) + (v.n === 1 ? ' venta' : ' ventas');
+    $('tNeto').textContent = num(v.neto);
+    $('tCobrado').textContent = num(v.cobrado);
+    $('tPorCobrar').textContent = num(v.por_cobrar);
+    pintarDias(d.por_dia || []);
+    pintarEmbudo(d.por_estado || []);
+    pintarCanal(d.por_canal || []);
+    pintarOrigen(d.origenes || []);
+  }
+
+  /* ---------- HOY (v1.3): lo que tienes que hacer hoy. Solo avisa; lo único que guarda es un teléfono. ---------- */
+  var HOY = null;
+  var NIVEL_TXT = { alto: 'Hoy', medio: 'Esta semana', bajo: 'Cuando puedas' };
+  var TIPO_TXT = {
+    seguimiento_hoy: 'Mensajes de seguimiento que tocan hoy',
+    cita_sin_resultado: 'Citas que ya pasaron sin resultado',
+    calificado_sin_cita: 'Calificados que no han agendado',
+    no_asistio: 'No asistieron: escríbeles para reagendar',
+    agendo_sin_cita: 'En «Agendó» sin fecha de cita',
+    seguimiento_sin_nota: 'En seguimiento sin nota',
+    por_cobrar: 'Cobros pendientes',
+    telefono: 'WhatsApp por confirmar',
+    seguimiento_terminado: 'Terminaron el plan de seguimiento'
+  };
+  function hoyBtn(a, i, j){
+    var cls = a.tipo === 'whatsapp' ? 'btn mini wa' : (a.tipo === 'telefono' && a.telefono ? 'btn mini' : 'btn ghost mini');
+    return '<button type="button" class="' + cls + '" data-hi="' + i + '" data-ha="' + j + '">' + esc(a.texto) + '</button>';
+  }
+  function hoyItem(it, i){
+    var h = '<div class="hitem ' + esc(it.nivel) + '">';
+    h += '<div class="htt"><span class="chip nv-' + esc(it.nivel) + '">' + esc(NIVEL_TXT[it.nivel] || it.nivel) + '</span> ' + esc(it.titulo) + '</div>';
+    if(it.detalle) h += '<div class="hdt">' + esc(it.detalle) + '</div>';
+    var acc = (it.acciones || []).map(function(a, j){ return hoyBtn(a, 'p' + i, j); }).join('');
+    var pideNumero = (it.acciones || []).some(function(a){ return a.tipo === 'telefono' && !a.telefono; });
+    if(pideNumero) acc = '<input type="tel" class="hinp" id="htel-' + it.lead.id + '" placeholder="+57 300 123 4567">' + acc;
+    if(acc) h += '<div class="acc">' + acc + '</div>';
+    return h + '</div>';
+  }
+  function hoyCita(c, i){
+    var h = '<div class="hcita' + (c.pasada ? ' pasada' : '') + '"><div class="hora">' + esc(c.hora) + '</div><div class="hqn">';
+    h += '<div class="hn">' + esc(c.lead.name || '(sin nombre)') + '</div>';
+    h += '<div><span class="chip st-' + esc(c.lead.status) + '">' + esc(NOMBRES[c.lead.status] || c.lead.status) + '</span>' + (c.pasada ? ' <span class="chip st-baja">ya pasó</span>' : '') + '</div>';
+    var acc = (c.acciones || []).map(function(a, j){ return hoyBtn(a, 'a' + i, j); }).join('');
+    if(acc) h += '<div class="acc">' + acc + '</div>';
+    return h + '</div></div>';
+  }
+  function pintarHoy(r){
+    HOY = r;
+    var pend = r.pendientes || [], ag = r.agenda || [];
+    $('hoyInfo').textContent = r.fecha + ' · revisado a las ' + r.hora;
+    var b = $('badgeHoy'), urgentes = pend.filter(function(p){ return p.nivel === 'alto'; }).length;
+    b.textContent = urgentes; b.hidden = !urgentes;
+    var h = '';
+    h += '<div class="tiles htiles">' +
+      '<div class="tile"><div class="k">Citas hoy</div><div class="v">' + ag.length + '</div></div>' +
+      '<div class="tile"><div class="k">Para hoy</div><div class="v">' + urgentes + '</div></div>' +
+      '<div class="tile"><div class="k">Leads nuevos 24 h</div><div class="v">' + (r.nuevos || []).length + '</div></div></div>';
+    h += '<div class="bloque"><h3>Tu agenda de hoy · ' + ag.length + '</h3>' + (ag.length ? '<div class="hagenda">' + ag.map(hoyCita).join('') + '</div>' : '<div class="empty" style="padding:14px 0;text-align:left;">Hoy no tienes citas registradas.</div>') + '</div>';
+    var grupos = {}, orden = [];
+    pend.forEach(function(it, i){ if(!grupos[it.tipo]){ grupos[it.tipo] = []; orden.push(it.tipo); } grupos[it.tipo].push(hoyItem(it, i)); });
+    h += '<div class="bloque"><h3>Pendientes · ' + pend.length + '</h3>';
+    if(!orden.length) h += '<div class="empty" style="padding:14px 0;text-align:left;">Nada pendiente: no se te está cayendo nadie.</div>';
+    orden.forEach(function(t){ h += '<div class="hgrupo"><div class="hg">' + esc(TIPO_TXT[t] || t) + ' · ' + grupos[t].length + '</div>' + grupos[t].join('') + '</div>'; });
+    h += '</div>';
+    var tc = (r.telefonos && r.telefonos.corregidos) || [];
+    if(tc.length) h += '<div class="bloque"><h3>WhatsApp corregidos (últimos 7 días) · ' + tc.length + '</h3>' + tc.map(function(t){ return '<div class="hitem bajo hlead" data-lead="' + t.lead + '"><div class="hdt"><b>' + esc(t.nombre || '(sin nombre)') + '</b>: ' + esc(t.antes || '—') + ' → ' + esc(t.despues) + ' · ' + esc(t.motivo) + (t.por === 'torre' ? '' : ' (solo)') + '</div></div>'; }).join('') + '</div>';
+    var nv = r.nuevos || [];
+    h += '<div class="bloque"><h3>Leads nuevos (24 h) · ' + nv.length + '</h3>' + (nv.length ? nv.map(function(l){ return '<div class="hitem bajo hlead" data-lead="' + l.id + '"><div class="hdt"><b>' + esc(l.name || '(sin nombre)') + '</b> <span class="chip st-' + esc(l.status) + '">' + esc(NOMBRES[l.status] || l.status) + '</span> ' + esc(rel(l.created_at)) + (l.source ? ' · ' + esc(l.source) : '') + '</div></div>'; }).join('') : '<div class="empty" style="padding:14px 0;text-align:left;">Sin leads nuevos en las últimas 24 horas.</div>') + '</div>';
+    $('hoyRoot').innerHTML = h;
+  }
+  function cargarHoy(){
+    if(!HOY) $('hoyRoot').innerHTML = '<div class="empty">Revisando tu CRM…</div>';
+    api('/torre/api/hoy').then(function(d){
+      if(d.ok) pintarHoy(d); else $('hoyRoot').innerHTML = '<div class="empty">No pude armar tu día. Toca Actualizar.</div>';
+    }).catch(function(){ $('hoyRoot').innerHTML = '<div class="empty">No pude armar tu día. Revisa tu internet.</div>'; });
+  }
+  function hoyAccion(ref, j){
+    if(!HOY) return;
+    var it = ref.charAt(0) === 'a' ? (HOY.agenda || [])[Number(ref.slice(1))] : (HOY.pendientes || [])[Number(ref.slice(1))];
+    var a = it && (it.acciones || [])[j]; if(!a) return;
+    if(a.tipo === 'ficha'){ abrirFicha(a.lead); return; }
+    if(a.tipo === 'whatsapp'){ window.open(a.url, '_blank', 'noopener'); return; }
+    if(a.tipo === 'telefono'){
+      var tel = a.telefono || '';
+      if(!tel){ var inp = $('htel-' + a.lead); tel = inp ? inp.value.trim() : ''; if(!tel){ if(inp) inp.focus(); return; } }
+      post('/torre/api/lead/' + a.lead + '/telefono', { telefono: tel }).then(function(r){
+        aviso(r.mensaje || (r.ok ? 'Número guardado.' : 'Ese número no sirve.'));
+        if(r.ok){ cargarHoy(); cargarLeads(); }
+      }).catch(function(){ aviso('No pude guardar el número. Revisa tu internet.'); });
+    }
+  }
+  $('hoyRoot').addEventListener('click', function(e){
+    var b = e.target.closest('[data-hi]');
+    if(b){ hoyAccion(b.getAttribute('data-hi'), Number(b.getAttribute('data-ha'))); return; }
+    var l = e.target.closest('.hlead'); if(l) abrirFicha(Number(l.getAttribute('data-lead')));
+  });
+
+  /* ---------- TABLERO (v1.3): el embudo en columnas, se arrastra con el mouse o con el dedo ---------- */
+  var COLS = [
+    { k:'curiosos', n:'Curiosos', c:'#8fb8e6', h:'Dejaron sus datos o te escribieron y todavía no califican. Nuevo, tibio y caliente van aquí con su chip.' },
+    { k:'calificados', n:'Calificados', c:'#b79bf0', h:'Califican para tu oferta. El siguiente paso: que agenden.' },
+    { k:'agendo', n:'Agendó', c:'#93d6c9', h:'Tienen cita contigo. Si llegó con fecha, la ves en tu hora.' },
+    { k:'seguimiento', n:'Seguimiento', c:'#f0b3d6', h:'Ya hablaron contigo y lo están pensando. Aquí ves qué mensaje del plan les toca.' },
+    { k:'compro', n:'Compró', c:'#7bc47f', h:'Venta registrada. Aquí ves lo que falta por cobrar.' },
+    { k:'fuera', n:'Fuera', c:'#e07a7a', h:'No asistieron, no calificaron o pidieron que no les escribas más.' }
+  ];
+  var ESTADO_COL = { curiosos:'curioso', calificados:'calificado', agendo:'agendo', seguimiento:'seguimiento', compro:'comprador', fuera:'baja' };
+  function pistaTarjeta(L){
+    var st = L.status;
+    if(st === 'comprador') return L.vendido ? '💵 ' + dinero(L.vendido) + ' · cobrado ' + num(L.cobrado) + (L.cobrado < L.vendido ? ' · falta ' + num(r2(L.vendido - L.cobrado)) : ' · pagado completo') : '💵 Sin venta registrada: ábrela y regístrala.';
+    if(st === 'seguimiento'){
+      var s = L.seg;
+      if(!s) return '💬 Sin nota: abre la ficha y cuenta qué pasó en la llamada.';
+      if(s.estado === 'hoy') return '📌 Hoy le toca el mensaje ' + s.n + ' de ' + s.de + ': ' + s.t;
+      if(s.estado === 'terminado') return '🏁 Terminó el plan de ' + s.de + ' mensajes' + (L.nota ? ' · «' + L.nota + '»' : '');
+      return '💬 Próximo mensaje (' + s.n + ' de ' + s.de + ') el ' + s.fecha + ': ' + s.t;
+    }
+    if(st === 'agendo') return L.cita ? (L.cita_pasada ? '📅 La cita fue el ' + L.cita + ': marca qué pasó' : '📅 Cita: ' + L.cita) : '📅 Agendó (sin fecha registrada)';
+    if(st === 'calificado') return '✅ Calificó · todavía no agenda' + (L.cita ? ' · cita: ' + L.cita : '');
+    if(st === 'no_asistio') return '🚫 No entró a la llamada' + (L.nota ? ' · «' + L.nota + '»' : '');
+    if(st === 'no_calificado') return '❌ No calificó' + (L.nota ? ' · «' + L.nota + '»' : '');
+    if(st === 'baja') return '🔕 Pidió que no le escriban más.';
+    if(L.ult_msg) return (L.ult_rol === 'user' ? '💬 Dijo: ' : '↪ Le escribiste: ') + '«' + L.ult_msg.slice(0, 80) + (L.ult_msg.length > 80 ? '…' : '') + '»';
+    if(L.source){ var so = String(L.source); return 'Llegó por ' + (so.length > 64 ? so.slice(0, 64) + '…' : so); }
+    return L.channel === 'manual' ? 'Lo agregaste a mano.' : 'Dejó sus datos en tu página.';
+  }
+  function pintarTablero(d){
+    $('board').innerHTML = COLS.map(function(c){
+      var leads = (d.columnas || {})[c.k] || [];
+      var cards = leads.map(function(L){
+        var pista = pistaTarjeta(L);
+        return '<div class="tcard" data-id="' + L.id + '" data-status="' + esc(L.status) + '" data-nombre="' + esc(L.name || '(sin nombre)') + '">' +
+          '<div class="t"><span class="n">' + esc(L.name || '(sin nombre)') + '</span><span class="ch">' + esc(CANALES[L.channel] || L.channel) + '</span></div>' +
+          '<div class="h' + (pista.indexOf('📌') === 0 ? ' hoy' : '') + '">' + esc(pista) + '</div>' +
+          '<div class="f"><span class="chip st-' + esc(L.status) + '">' + esc(NOMBRES[L.status] || L.status) + '</span><span class="tm" title="' + esc(fmtFecha(L.last_seen)) + '">' + esc(rel(L.last_seen)) + '</span></div></div>';
+      }).join('');
+      return '<div class="col" data-col="' + c.k + '" style="--c:' + c.c + '"><div class="colh"><span class="dot"></span><span class="nm">' + c.n + '</span><span class="ct">' + leads.length + '</span></div><div class="hint">' + c.h + '</div><div class="cards">' + (cards || '<div class="vacio">Nadie por aquí.</div>') + '</div></div>';
+    }).join('');
+    $('tableroInfo').textContent = (d.total || 0) + ' leads · ' + new Date().toLocaleTimeString('es', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
+  }
+  function cargarTablero(){ api('/torre/api/tablero').then(function(d){ if(d.ok) pintarTablero(d); }).catch(function(){}); }
+  function deshacerEstado(id, statusDe){
+    post('/torre/api/lead/' + id + '/estado', { status: statusDe }).then(function(){ aviso('Deshecho: volvió a ' + (NOMBRES[statusDe] || statusDe) + '.'); recargarTodo(); }).catch(function(){ aviso('No se pudo deshacer. Revisa tu internet.'); });
+  }
+  /* Reglas al soltar: Seguimiento pide la nota, Compró abre la venta, Fuera pregunta por qué; el resto se mueve con «Deshacer». */
+  function moverLead(card, colDe, colA){
+    if(colDe === colA) return;
+    var id = Number(card.getAttribute('data-id')), statusDe = card.getAttribute('data-status'), nombre = card.getAttribute('data-nombre');
+    if(colA === 'seguimiento'){
+      hoja('<h3>' + esc(nombre) + ' pasa a Seguimiento</h3><p>Es el mismo botón «Seguimiento» de la ficha. Cuenta qué le gustó, qué lo frena y qué quedó pendiente: con esa nota se arma su plan de 6 mensajes en 14 días.</p><textarea id="hNota" placeholder="Ej: su objeción es la inversión; le gustó la demo; lo revisa con su socio esta semana."></textarea><div class="row"><button class="btn ghost" type="button" id="hNo">Cancelar</button><button class="btn" type="button" id="hSi">Guardar y mover</button></div>', function(s){
+        s.querySelector('#hNo').addEventListener('click', function(){ cerrarHoja(); cargarTablero(); });
+        s.querySelector('#hNota').focus();
+        s.querySelector('#hSi').addEventListener('click', function(){
+          var bt = this, t = s.querySelector('#hNota').value.trim();
+          if(!t){ s.querySelector('#hNota').focus(); return; }
+          bt.disabled = true; bt.textContent = 'Guardando…';
+          post('/torre/api/lead/' + id + '/resultado', { resultado: 'seguimiento', nota: t }).then(function(res){
+            cerrarHoja(); aviso(nombre + ': ' + (res.mensaje || 'listo.')); recargarTodo();
+          }).catch(function(){ bt.disabled = false; bt.textContent = 'Guardar y mover'; });
+        });
+      });
+      return;
+    }
+    if(colA === 'compro'){
+      abrirFicha(id, function(dr){
+        var bv = dr.querySelector('#btnVentaNueva'); if(bv && !bv.hidden) bv.click();
+        var f = dr.querySelector('#formVenta'); if(f) dr.scrollTop = f.offsetTop - 90;
+      });
+      aviso('Registra la venta en la ficha: con eso ' + nombre + ' pasa a Compró.');
+      return;
+    }
+    if(colA === 'fuera'){
+      hoja('<h3>' + esc(nombre) + ' sale del embudo</h3><p>Elige por qué. No asistió y No calificó son los mismos botones de la ficha.</p><div class="opts"><button class="btn ghost" type="button" data-v="no_asistio">🚫 No asistió a la llamada</button><button class="btn ghost" type="button" data-v="no_calificado">❌ No calificó</button><button class="btn ghost" type="button" data-v="baja">🔕 Baja: no escribirle más</button></div><label class="campo" style="margin-top:12px;">Nota (opcional)<textarea id="hNota" style="min-height:60px;"></textarea></label><div class="row"><button class="btn ghost" type="button" id="hNo">Cancelar</button></div>', function(s){
+        s.querySelector('#hNo').addEventListener('click', function(){ cerrarHoja(); cargarTablero(); });
+        var ops = s.querySelectorAll('[data-v]');
+        for(var i = 0; i < ops.length; i++){
+          (function(b){
+            b.addEventListener('click', function(){
+              var v = b.getAttribute('data-v'), t = s.querySelector('#hNota').value.trim();
+              for(var j = 0; j < ops.length; j++) ops[j].disabled = true;
+              var p = v === 'baja' ? post('/torre/api/lead/' + id + '/estado', { status: 'baja' }) : post('/torre/api/lead/' + id + '/resultado', { resultado: v, nota: t });
+              p.then(function(res){
+                cerrarHoja();
+                aviso(nombre + ': ' + (res.mensaje || 'listo.'), v === 'baja' ? function(){ deshacerEstado(id, statusDe); } : null);
+                recargarTodo();
+              }).catch(function(){ for(var j = 0; j < ops.length; j++) ops[j].disabled = false; });
+            });
+          })(ops[i]);
+        }
+      });
+      return;
+    }
+    post('/torre/api/lead/' + id + '/estado', { status: ESTADO_COL[colA] }).then(function(res){
+      if(!res.ok){ aviso(res.mensaje || 'No se pudo mover.'); cargarTablero(); return; }
+      aviso(nombre + ' ' + (res.mensaje || 'listo.'), function(){ deshacerEstado(id, statusDe); });
+      recargarTodo();
+    }).catch(function(){ aviso('No se pudo conectar. Revisa tu internet.'); cargarTablero(); });
+  }
+  /* Arrastre: con mouse basta mover 6 px; con el dedo hay que dejarlo quieto 350 ms (si no, la columna se desliza normal). */
+  var drag = null;
+  function colEn(x, y){ var el = document.elementFromPoint(x, y); return el ? el.closest('.col') : null; }
+  function empezarDrag(e){
+    drag.movido = true;
+    var g = drag.card.cloneNode(true); g.classList.add('tghost'); g.style.width = drag.card.offsetWidth + 'px'; document.body.appendChild(g); drag.ghost = g;
+    drag.card.classList.add('drag');
+    try { drag.card.setPointerCapture(e.pointerId); } catch(err){}
+    try { if(navigator.vibrate) navigator.vibrate(25); } catch(err){}
+    moverGhost(e);
+  }
+  function moverGhost(e){
+    if(!drag || !drag.ghost) return;
+    drag.ghost.style.left = (e.clientX - drag.dx) + 'px'; drag.ghost.style.top = (e.clientY - drag.dy) + 'px';
+    var col = colEn(e.clientX, e.clientY), cols = $('board').querySelectorAll('.col');
+    for(var i = 0; i < cols.length; i++) cols[i].classList.toggle('over', cols[i] === col);
+  }
+  $('board').addEventListener('pointerdown', function(e){
+    var card = e.target.closest('.tcard'); if(!card || e.button) return;
+    var r = card.getBoundingClientRect();
+    drag = { card: card, origen: card.closest('.col'), x0: e.clientX, y0: e.clientY, dx: e.clientX - r.left, dy: e.clientY - r.top, ghost: null, movido: false, timer: null, tacto: e.pointerType === 'touch' };
+    if(drag.tacto){ var ev0 = e; drag.timer = setTimeout(function(){ if(drag && !drag.movido) empezarDrag(ev0); }, 350); }
+  });
+  $('board').addEventListener('pointermove', function(e){
+    if(!drag) return;
+    if(!drag.movido){
+      var dist = Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0);
+      if(drag.tacto){ if(dist > 10){ clearTimeout(drag.timer); drag = null; } return; }
+      if(dist < 6) return;
+      empezarDrag(e);
+    }
+    moverGhost(e);
+  });
+  $('board').addEventListener('touchmove', function(e){ if(drag && drag.movido) e.preventDefault(); }, { passive: false });
+  $('board').addEventListener('contextmenu', function(e){ if(drag) e.preventDefault(); });
+  function finDrag(e){
+    if(!drag) return;
+    var d = drag; drag = null; clearTimeout(d.timer);
+    var cols = $('board').querySelectorAll('.col');
+    for(var i = 0; i < cols.length; i++) cols[i].classList.remove('over');
+    if(d.ghost) d.ghost.remove();
+    d.card.classList.remove('drag');
+    if(e.type === 'pointercancel') return;
+    if(!d.movido){ abrirFicha(Number(d.card.getAttribute('data-id'))); return; }
+    var col = colEn(e.clientX, e.clientY);
+    if(!col) return;
+    var colA = col.getAttribute('data-col'), colDe = d.origen.getAttribute('data-col');
+    if(colA === colDe) return;
+    /* Mueve la tarjeta de una vez para que se sienta inmediato; el servidor confirma y se repinta. */
+    if(colA !== 'seguimiento' && colA !== 'compro' && colA !== 'fuera'){ var cs = col.querySelector('.cards'), v = cs.querySelector('.vacio'); if(v) v.remove(); cs.insertBefore(d.card, cs.firstChild); }
+    moverLead(d.card, colDe, colA);
+  }
+  $('board').addEventListener('pointerup', finDrag);
+  $('board').addEventListener('pointercancel', finDrag);
 
   function pintarDias(rows){
     var mapa = {}; rows.forEach(function(r){ mapa[r.d] = r.n; });
@@ -934,7 +1865,7 @@ function torreHtml(env: Env): string {
       phone: tel || null,
       source: $('nOrigen').value.trim() || null
     }}).then(function(d){
-      if(d.ok){ cerrarModal(); cargarStats(); page = 1; cargarLeads(); }
+      if(d.ok){ cerrarModal(); page = 1; recargarTodo(); aviso('Lead guardado.'); }
       else { $('nErr').textContent = 'No pude guardarlo. Revisa los datos.'; }
     }).catch(function(){});
   });
@@ -942,7 +1873,7 @@ function torreHtml(env: Env): string {
   /* ---------- ficha ---------- */
   function cerrarFicha(){ $('drawer').hidden = true; $('drawerBg').hidden = true; }
   $('drawerBg').addEventListener('click', cerrarFicha);
-  document.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ cerrarFicha(); cerrarModal(); } });
+  document.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ cerrarFicha(); cerrarModal(); cerrarHoja(); } });
 
   function primerNombre(nombre){
     var n = String(nombre || '').trim().split(' ')[0];
@@ -956,7 +1887,12 @@ function torreHtml(env: Env): string {
   function eventoLegible(ev){
     var p = {}; try { p = JSON.parse(ev.payload || '{}') || {}; } catch(e){}
     var t = String(ev.type || '');
-    if(t.indexOf('estado: ') === 0) return { txt: 'Pasó a «' + (NOMBRES[t.slice(8)] || t.slice(8)) + '»' };
+    if(t.indexOf('estado: ') === 0) return { txt: 'Pasó a «' + (NOMBRES[t.slice(8)] || t.slice(8)) + '»' + (p.de ? ' (estaba en «' + (NOMBRES[p.de] || p.de) + '»)' : '') };
+    if(t === 'venta') return { txt: 'Venta registrada: ' + dinero(p.total) + (p.cuotas > 1 ? ' en ' + p.cuotas + ' cuotas' : ' de contado'), x: 'Te quedan ' + dinero(p.neto) + (p.primer_pago ? ' · pagó ' + dinero(p.primer_pago) + ' ese día' : '') };
+    if(t === 'pago') return { txt: 'Pago recibido: ' + dinero(p.monto) };
+    if(t === 'pago_borrado') return { txt: 'Borraste un pago de ' + dinero(p.monto) };
+    if(t === 'venta_borrada') return { txt: 'Borraste una venta de ' + dinero(p.total) };
+    if(t === 'telefono_corregido') return { txt: 'WhatsApp corregido: ' + (p.antes || '—') + ' → ' + (p.despues || ''), x: (p.por === 'torre' ? 'Lo corregiste tú' : 'Lo corrigió el CRM solo') + (p.motivo ? ' · ' + p.motivo : '') };
     if(t === 'respuestas') return { txt: 'Llenó el formulario' };
     if(t === 'cita') return { txt: 'Agendó una cita', x: p.inicio ? new Date(p.inicio).toLocaleString('es',{ timeZone:TZ, weekday:'long', day:'numeric', month:'long', hour:'numeric', minute:'2-digit', hour12:true }) + ' (tu hora)' : (p.texto || '') };
     if(t === 'resultado_llamada') return { txt: 'Resultado de la llamada: ' + (NOMBRES[p.resultado] || p.resultado || ''), x: p.nota ? String(p.nota).slice(0, 160) + (String(p.nota).length > 160 ? '…' : '') : '' };
@@ -973,7 +1909,114 @@ function torreHtml(env: Env): string {
     setTimeout(function(){ btn.textContent = antes; }, 1300);
   }
 
-  function abrirFicha(id){
+  /* ---------- Venta y cobros (v1.3) ---------- */
+  function htmlVentas(d){
+    var ventas = d.ventas || [], L = d.lead || {}, h = [];
+    h.push('<div class="sec">Venta</div>');
+    if(!ventas.length && L.status === 'comprador') h.push('<div class="mail-msg" style="margin:0 0 8px;">Lo marcaste como comprador: registra cuánto te compró para llevar la cuenta de lo cobrado.</div>');
+    ventas.forEach(function(v){
+      var pagos = v.pagos || [];
+      var pagado = r2(pagos.reduce(function(a, p){ return a + p.monto; }, 0));
+      var falta = r2(Math.max(0, v.total - pagado));
+      var pct = v.total ? Math.min(100, Math.round(pagado * 100 / v.total)) : 0;
+      var estado = falta <= 0 ? 'Pagada completa ✓' : (v.cuotas > 1 ? pagos.length + ' de ' + v.cuotas + ' cuotas' : 'Pendiente de pago');
+      var x = '<div class="venta">';
+      x += '<div class="venta-h"><span>' + (v.cuotas > 1 ? 'Venta a ' + v.cuotas + ' cuotas' : 'Venta de contado') + ' · ' + esc(fmtFecha(v.created_at).split(',')[0]) + '</span><span class="chip st-comprador">' + esc(estado) + '</span></div>';
+      x += '<div class="venta-nums"><div><div class="k">Total</div><div class="v">' + esc(dinero(v.total)) + '</div></div>' +
+           '<div><div class="k">Comisiones</div><div class="v">' + esc(dinero(v.comision)) + '</div></div>' +
+           '<div><div class="k">Te queda</div><div class="v gold">' + esc(dinero(r2(v.total - v.comision))) + '</div></div></div>';
+      x += '<div class="barra"><div class="relleno" style="width:' + pct + '%"></div></div>';
+      x += '<div class="venta-sub">Recibido ' + esc(dinero(pagado)) + ' de ' + esc(num(v.total)) + (falta > 0 ? ' · falta ' + esc(dinero(falta)) : '') + '</div>';
+      pagos.forEach(function(p, i){
+        x += '<div class="pago"><span class="t">' + esc(fmtFecha(p.created_at).split(',')[0]) + '</span><span class="m">' + (v.cuotas > 1 ? 'Cuota ' + (i + 1) + ' · ' : 'Pago · ') + esc(dinero(p.monto)) + '</span>' +
+             '<button class="mini" type="button" data-borrar="pago" data-id="' + p.id + '">Borrar</button></div>';
+      });
+      if(falta > 0){
+        var restantes = v.cuotas - pagos.length;
+        var sugerido = restantes > 1 ? r2(falta / restantes) : falta;
+        x += '<form class="pago-form" data-venta="' + v.id + '"><input inputmode="decimal" aria-label="Monto del pago" value="' + esc(num(sugerido)) + '">' +
+             '<button class="btn" type="submit">+ Registrar pago</button></form>';
+      }
+      x += '<div style="margin-top:10px;"><button class="mini" type="button" data-borrar="venta" data-id="' + v.id + '">Borrar esta venta</button></div>';
+      h.push(x + '</div>');
+    });
+    h.push('<button class="btn' + (ventas.length ? ' ghost' : '') + '" type="button" id="btnVentaNueva" style="width:100%;">' + (ventas.length ? '+ Registrar otra venta' : '💰 Registrar venta') + '</button>');
+    h.push('<form id="formVenta" class="res-form" hidden>' +
+      '<div class="campos2">' +
+        '<label class="campo">Precio total (' + MONEDA + ')<input id="vTotal" inputmode="decimal" placeholder="Ej: 1.500"></label>' +
+        '<label class="campo">Comisiones (' + MONEDA + ')<input id="vComision" inputmode="decimal" value="0"></label>' +
+      '</div>' +
+      '<div class="campos2">' +
+        '<label class="campo">¿Cómo paga?<select id="vCuotas"><option value="1">De contado</option>' +
+          [2,3,4,5,6,8,10,12].map(function(n){ return '<option value="' + n + '">' + n + ' cuotas</option>'; }).join('') + '</select></label>' +
+        '<label class="campo">Ya pagó hoy (' + MONEDA + ')<input id="vPago" inputmode="decimal" value="0"></label>' +
+      '</div>' +
+      '<div class="mail-msg" style="margin:-2px 0 10px;">Comisiones: lo que se queda la pasarela de pago, el vendedor o el closer. Si no hay, déjalo en 0.</div>' +
+      '<div class="resumen" id="vResumen"></div>' +
+      '<button class="btn full" type="submit">Guardar venta</button>' +
+      '<div id="vMsg" class="mail-msg"></div>' +
+    '</form>');
+    return h.join('');
+  }
+  function activarVentas(dr, id){
+    var refrescar = function(msg){ if(msg) aviso(msg); abrirFicha(id); recargarTodo(); };
+    var form = dr.querySelector('#formVenta'), bNueva = dr.querySelector('#btnVentaNueva');
+    if(bNueva) bNueva.addEventListener('click', function(){ form.hidden = false; bNueva.hidden = true; dr.querySelector('#vTotal').focus(); });
+    if(form){
+      var fT = dr.querySelector('#vTotal'), fC = dr.querySelector('#vComision'), fQ = dr.querySelector('#vCuotas'), fP = dr.querySelector('#vPago');
+      var pagoTocado = false;
+      fP.addEventListener('input', function(){ pagoTocado = true; });
+      var resumir = function(){
+        var t = leerMonto(fT.value), q = Number(fQ.value) || 1;
+        if(!pagoTocado && t > 0) fP.value = num(r2(t / q));
+        var c = leerMonto(fC.value) || 0;
+        dr.querySelector('#vResumen').innerHTML = t > 0
+          ? 'Te queda <b>' + esc(dinero(r2(t - c))) + '</b>' + (q > 1 ? ' · ' + q + ' cuotas de ' + esc(dinero(r2(t / q))) : ' · de contado')
+          : 'Escribe el precio total.';
+      };
+      [fT, fC, fP].forEach(function(el){ el.addEventListener('input', resumir); });
+      fQ.addEventListener('change', resumir);
+      resumir();
+      form.addEventListener('submit', function(ev){
+        ev.preventDefault();
+        var msg = dr.querySelector('#vMsg'), boton = form.querySelector('button[type=submit]');
+        var body = { total: leerMonto(fT.value), comision: leerMonto(fC.value) || 0, cuotas: Number(fQ.value) || 1, pago: leerMonto(fP.value) || 0 };
+        if(!(body.total > 0)){ msg.className = 'mail-msg err'; msg.textContent = 'Escribe el precio total.'; fT.focus(); return; }
+        boton.disabled = true; boton.textContent = 'Guardando…';
+        post('/torre/api/lead/' + id + '/venta', body).then(function(res){
+          if(!res.ok){ msg.className = 'mail-msg err'; msg.textContent = res.mensaje || 'No se pudo guardar.'; boton.disabled = false; boton.textContent = 'Guardar venta'; return; }
+          refrescar(res.mensaje);
+        }).catch(function(){ msg.className = 'mail-msg err'; msg.textContent = 'No pude conectar. Revisa tu internet.'; boton.disabled = false; boton.textContent = 'Guardar venta'; });
+      });
+    }
+    var fPagos = dr.querySelectorAll('.pago-form');
+    for(var i = 0; i < fPagos.length; i++){
+      (function(f){
+        f.addEventListener('submit', function(ev){
+          ev.preventDefault();
+          var b = f.querySelector('button'); b.disabled = true;
+          post('/torre/api/venta/' + f.getAttribute('data-venta') + '/pago', { monto: leerMonto(f.querySelector('input').value) }).then(function(res){
+            if(!res.ok){ b.disabled = false; aviso(res.mensaje || 'No se pudo guardar el pago.'); return; }
+            refrescar(res.mensaje);
+          }).catch(function(){ b.disabled = false; aviso('No pude conectar. Revisa tu internet.'); });
+        });
+      })(fPagos[i]);
+    }
+    /* Borrar pide doble toque, para no borrar por error. */
+    var borrar = dr.querySelectorAll('[data-borrar]');
+    for(var j = 0; j < borrar.length; j++){
+      (function(b){
+        var armado = false, tArm = null, txt = b.textContent;
+        b.addEventListener('click', function(){
+          if(!armado){ armado = true; b.classList.add('confirmar'); b.textContent = '¿Seguro? Toca otra vez'; tArm = setTimeout(function(){ armado = false; b.classList.remove('confirmar'); b.textContent = txt; }, 4000); return; }
+          clearTimeout(tArm); b.disabled = true;
+          post('/torre/api/' + b.getAttribute('data-borrar') + '/' + b.getAttribute('data-id') + '/borrar').then(function(res){ refrescar(res.mensaje); }).catch(function(){ b.disabled = false; });
+        });
+      })(borrar[j]);
+    }
+  }
+
+  function abrirFicha(id, despues){
     api('/torre/api/lead/' + id).then(function(d){
       if(!d.ok) return;
       var L = d.lead || {};
@@ -989,13 +2032,20 @@ function torreHtml(env: Env): string {
       html.push('<div class="fitem"><div class="k">Correo</div><div class="v">' + (L.email ? '<a href="mailto:' + esc(L.email) + '">' + esc(L.email) + '</a>' : '—') + '</div></div>');
       html.push('<div class="fitem"><div class="k">WhatsApp</div><div class="v">' +
         (waLink ? '<a target="_blank" rel="noopener" href="' + esc(waLink) + '">' + esc(X.whatsapp) + ' ↗</a>' : esc(L.phone || '—')) +
-        (L.phone && !X.whatsapp ? '<div class="aviso-tel">⚠️ Sin indicativo de país: confírmalo antes de escribirle.</div>' : '') +
         '</div></div>');
       html.push('<div class="fitem"><div class="k">Origen</div><div class="v">' + esc(L.source || '—') + '</div></div>');
       html.push('<div class="fitem"><div class="k">Lead #</div><div class="v">' + L.id + '</div></div>');
       html.push('<div class="fitem"><div class="k">Llegó</div><div class="v">' + esc(fmtFecha(L.created_at)) + '</div></div>');
       html.push('<div class="fitem"><div class="k">Último visto</div><div class="v">' + esc(fmtFecha(L.last_seen)) + '</div></div>');
       html.push('</div>');
+      /* WhatsApp por confirmar (v1.3): eliges el país con un toque o escribes el número completo. */
+      var T = X.telefono;
+      if(L.phone && !X.whatsapp && T){
+        html.push('<div class="res-form" id="telFix"><div class="aviso-tel" style="margin:0 0 6px;">⚠️ Escribió ' + esc(L.phone) + ' y así no le llega ningún WhatsApp: ' + esc(T.motivo) + '.</div>' +
+          '<div class="tel-fix">' + (T.opciones || []).map(function(o){ return '<button class="btn mini" type="button" data-tel="' + esc(o.telefono) + '">' + esc(o.pais) + ' ' + esc(o.telefono) + '</button>'; }).join('') + '</div>' +
+          '<div class="tel-fix"><input type="tel" class="hinp" id="telOtro" placeholder="O escríbelo completo: +57 300 123 4567"><button class="btn ghost mini" type="button" id="telGuardar">Guardar</button></div>' +
+          '<div class="mail-msg" id="telMsg"></div></div>');
+      }
 
       var R = X.respuestas;
       if(R && Object.keys(R).length){
@@ -1013,7 +2063,7 @@ function torreHtml(env: Env): string {
       if(ult && L.status === pr.resultado){
         html.push('<div class="res-actual">Marcado como <span class="chip st-' + esc(pr.resultado) + '">' + esc(NOMBRES[pr.resultado] || pr.resultado) + '</span> · ' + esc(fmtFecha(ult.created_at)) +
           (pr.nota ? '<span class="nota">' + esc(pr.nota) + '</span>' : '') + '</div>');
-        html.push('<form id="formNota" class="res-form"><label class="campo">¿Se te quedó algo por fuera? Agrégalo aquí: se pega a la nota de arriba con la fecha<textarea id="nAgregar" placeholder="Ej: también le mostré la demo; lo que todavía no ve es cuánto le ahorra al mes."></textarea></label><button class="btn ghost full" type="submit" id="nGuardar">Agregar a la nota</button><div id="nMsg" class="mail-msg"></div></form>');
+        html.push('<form id="formNota" class="res-form"><label class="campo">¿Se te quedó algo por fuera? Agrégalo aquí: se pega a la nota de arriba con la fecha<textarea id="nAgregar" placeholder="Ej: también le mostré la demo; lo que todavía no ve es cuánto le ahorra al mes."></textarea></label><button class="btn ghost full" type="submit" id="naGuardar">Agregar a la nota</button><div id="nMsg" class="mail-msg"></div></form>');
       }
       html.push('<div class="resultados">' + RESULTADOS.map(function(r){
         return '<button class="res' + (L.status === r.v ? ' activo' : '') + '" type="button" data-res="' + r.v + '">' + esc(r.t) + '</button>';
@@ -1030,6 +2080,9 @@ function torreHtml(env: Env): string {
           return '<li class="' + (paso ? 'paso' : '') + (esHoy ? ' hoy' : '') + '"><span class="d">día ' + p.dia + ' · ' + esc(fecha) + '</span><span><b>' + esc(p.t) + '.</b> ' + esc(p.d) + '</span></li>';
         }).join('') + '</ul>');
       }
+
+      /* ---- Venta y cobros (v1.3) ---- */
+      html.push(htmlVentas(d));
 
       html.push('<div class="sec">Cambiar estado</div>');
       html.push('<div style="display:flex;gap:8px;align-items:center;">');
@@ -1073,7 +2126,7 @@ function torreHtml(env: Env): string {
       dr.querySelector('#dGuardaEstado').addEventListener('click', function(){
         var nuevo = dr.querySelector('#dEstado').value;
         api('/torre/api/lead/' + id + '/estado', { method: 'POST', body: { status: nuevo } }).then(function(r){
-          if(r.ok){ botonListo(dr.querySelector('#dGuardaEstado')); cargarStats(); cargarLeads(); }
+          if(r.ok){ botonListo(dr.querySelector('#dGuardaEstado')); recargarTodo(); }
         }).catch(function(){});
       });
       dr.querySelector('#dGuardaNotas').addEventListener('click', function(){
@@ -1114,14 +2167,19 @@ function torreHtml(env: Env): string {
         bR.disabled = true; bR.textContent = 'Guardando…';
         api('/torre/api/lead/' + id + '/resultado', { method: 'POST', body: { resultado: elegido, nota: dr.querySelector('#rNota').value } }).then(function(r){
           if(!r.ok){ bR.disabled = false; bR.textContent = 'Guardar: ' + NOMBRES[elegido]; mR.className = 'mail-msg err'; mR.textContent = r.mensaje || 'No se pudo guardar.'; return; }
-          cargarStats(); cargarLeads(); abrirFicha(id);
+          if(r.mensaje) aviso(r.mensaje);
+          recargarTodo();
+          abrirFicha(id, elegido === 'comprador' ? function(dr2){
+            var bv = dr2.querySelector('#btnVentaNueva'); if(bv && !(dr2.querySelectorAll('.venta').length)) bv.click();
+            var f = dr2.querySelector('#formVenta'); if(f && !f.hidden) dr2.scrollTop = f.offsetTop - 90;
+          } : null);
         }).catch(function(){ bR.disabled = false; bR.textContent = 'Guardar: ' + NOMBRES[elegido]; mR.className = 'mail-msg err'; mR.textContent = 'No pude conectar. Revisa tu internet.'; });
       });
       var fN = dr.querySelector('#formNota');
       if(fN){
         fN.addEventListener('submit', function(ev){
           ev.preventDefault();
-          var ta = dr.querySelector('#nAgregar'), bN = dr.querySelector('#nGuardar'), mN = dr.querySelector('#nMsg');
+          var ta = dr.querySelector('#nAgregar'), bN = dr.querySelector('#naGuardar'), mN = dr.querySelector('#nMsg');
           var tx = ta.value.trim();
           if(!tx || bN.disabled) return;
           bN.disabled = true; bN.textContent = 'Guardando…';
@@ -1131,8 +2189,24 @@ function torreHtml(env: Env): string {
           }).catch(function(){ bN.disabled = false; bN.textContent = 'Agregar a la nota'; mN.className = 'mail-msg err'; mN.textContent = 'No pude conectar. Revisa tu internet.'; });
         });
       }
+      /* WhatsApp por confirmar */
+      var guardarTel = function(tel){
+        var mT = dr.querySelector('#telMsg');
+        post('/torre/api/lead/' + id + '/telefono', { telefono: tel }).then(function(r){
+          if(!r.ok){ mT.className = 'mail-msg err'; mT.textContent = r.mensaje || 'Ese número no sirve.'; return; }
+          aviso(r.mensaje || 'Número guardado.'); recargarTodo(); abrirFicha(id);
+        }).catch(function(){ mT.className = 'mail-msg err'; mT.textContent = 'No pude conectar. Revisa tu internet.'; });
+      };
+      var bTel = dr.querySelectorAll('[data-tel]');
+      for(var k = 0; k < bTel.length; k++){
+        (function(b){ b.addEventListener('click', function(){ guardarTel(b.getAttribute('data-tel')); }); })(bTel[k]);
+      }
+      var tG = dr.querySelector('#telGuardar');
+      if(tG) tG.addEventListener('click', function(){ var v = dr.querySelector('#telOtro').value.trim(); if(v) guardarTel(v); else dr.querySelector('#telOtro').focus(); });
+      activarVentas(dr, id);
       dr.hidden = false; $('drawerBg').hidden = false;
       dr.scrollTop = 0;
+      if(despues) despues(dr);
     }).catch(function(){});
   }
 
@@ -1141,11 +2215,10 @@ function torreHtml(env: Env): string {
     api('/torre/api/stats').then(function(d){
       if(d && d.ok){
         showApp();
-        $('tTotal').textContent = d.total; $('tHoy').textContent = d.hoy;
-        $('tSemana').textContent = d.semana; $('tComp').textContent = d.compradores;
-        pintarDias(d.por_dia || []); pintarEmbudo(d.por_estado || []);
-        pintarCanal(d.por_canal || []); pintarOrigen(d.origenes || []);
+        pintarStats(d);
         page = 1; cargarLeads();
+        /* Abre en la pestaña del link (/torre#tablero) o en «Hoy». */
+        irA((location.hash || '').replace('#', '') || 'hoy');
       }
     }).catch(function(){});
   }

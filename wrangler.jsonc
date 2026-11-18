@@ -36,6 +36,9 @@
     // 57 Colombia · 52 México · 593 Ecuador · 51 Perú · 56 Chile · 54 Argentina
     // 58 Venezuela · 1 EE. UU. · 34 España · 507 Panamá · 506 Costa Rica
     "PAIS_TELEFONO": "57",
+    // En qué moneda vendes (3 letras): sale en las ventas, cuotas y cobros de la Torre.
+    // USD dólares · COP pesos colombianos · MXN pesos mexicanos · EUR euros · PEN soles
+    "MONEDA": "USD",
     // ¿Cuándo te aviso por correo? "nuevo,agendo" (cada lead nuevo y cada cita),
     // "agendo" (solo cuando agendan) o "no" (nunca). Necesita Brevo: mira abajo.
     "AVISOS": "nuevo,agendo",

@@ -12,8 +12,11 @@ Deja de pagarle mensualidad a un CRM. Este es el mismo CRM que usamos en [Imperi
 - 📧 **Aviso a tu correo al instante** cuando llega un lead o cuando agenda: nombre, WhatsApp, correo, de qué anuncio vino, sus respuestas y un botón verde para escribirle por WhatsApp.
 - 💬 **WhatsApp a un clic**: el número queda con el indicativo de su país (+57...) aunque lo hayan escrito sin él, y la ficha tiene el botón para escribirle con el saludo ya escrito.
 - 📅 **Citas en TU hora**: si un lead de Venezuela agenda a las 4 p. m. de allá, tú lo ves a las 3 p. m. de Bogotá.
-- 🗼 **Torre de Control**: panel visual con leads por día, embudo por temperatura (nuevo → curioso → tibio → caliente → calificado → agendó → comprador), canales y campañas.
+- 🗼 **Torre de Control** con 3 pestañas: **Hoy** (lo que tienes que hacer hoy), **Resumen** (leads por día, embudo por temperatura, canales, campañas y ventas) y **Tablero** (el embudo en columnas, arrastrando tarjetas).
+- ☀️ **Hoy**: tus citas del día, a quién le toca mensaje de seguimiento, los calificados que no agendan, los que no asistieron, las citas que pasaron sin que marcaras qué pasó y los cobros atrasados. Cada uno con su botón de WhatsApp.
+- 🗂️ **Tablero**: Curiosos → Calificados → Agendó → Seguimiento → Compró → Fuera. Arrastras la tarjeta (también con el dedo en el celular) y, si te equivocas, «Deshacer».
 - 📞 **Después de la llamada**: marcas qué pasó (compró, seguimiento, no calificado, no asistió) y dejas tu nota. Si queda en seguimiento, la ficha te arma el **plan de 6 toques en 14 días** con las fechas de cada mensaje.
+- 💰 **Ventas y cobros**: precio, comisiones y cuotas de cada venta; registras cada pago y ves cuánto te falta cobrar.
 - ✍️ **Gestión manual**: agrega leads a mano, cambia su estado, guarda notas de cada uno.
 - 🔐 **Tu clave, tus datos**: la primera vez que abres la Torre creas tu clave. Nadie más entra.
 - 🎨 **Tu marca**: pon el nombre de tu negocio y tu color en 2 líneas de configuración y el panel entero cambia solo.
@@ -52,6 +55,29 @@ La venta casi nunca se cierra en la primera llamada. Esto es lo que aprendimos h
 > Con el agente de seguimiento del arsenal de Imperio, esos 6 mensajes se redactan y se mandan solos a partir de tu nota. Aquí los mandas tú; el plan te dice cuándo y qué.
 
 <p><img src="docs/seguimiento.png" alt="Ficha del lead: resultado de la llamada, nota y plan de seguimiento" width="300"></p>
+
+## 🆕 Novedades v1.3 · tu día, tu embudo y tu plata
+
+Con más leads entrando cada semana, el problema dejó de ser capturarlos: era saber a quién atender hoy y no dejar plata sobre la mesa.
+
+| Lo que pasaba | Cómo quedó |
+|---|---|
+| Abrías la Torre y no sabías por dónde empezar: a quién escribirle hoy, quién se estaba enfriando. | Pestaña **Hoy** (la primera que abre): tus citas del día en tu hora, a quién le toca hoy el mensaje de seguimiento (con el propósito del mensaje y tu nota de la llamada), calificados que llevan 2 días sin agendar, los que no asistieron, citas que ya pasaron sin resultado, cobros con más de 30 días sin pago y los WhatsApp por confirmar. Cada uno con su botón de WhatsApp y su ficha. |
+| La lista de leads no te dejaba ver el embudo de un vistazo. | **Tablero** en columnas: Curiosos · Calificados · Agendó · Seguimiento · Compró · Fuera. Cada tarjeta te dice lo importante (la cita, qué mensaje del plan le toca, cuánto falta por cobrar). Arrastras y listo; en el celular la dejas quieta un instante y la arrastras. |
+| Mover a alguien a Seguimiento o a Compró sin contar qué pasó dejaba el plan vacío. | Al soltar en **Seguimiento** te pide la nota de la llamada; en **Compró** te abre la venta; en **Fuera** te pregunta por qué (no asistió, no calificó o baja). Lo demás se mueve con «Deshacer» por si te equivocas. |
+| Marcabas «Compró» pero no sabías cuánto te faltaba por cobrar. | **Ventas y cobros** en la ficha: precio, comisiones (pasarela, vendedor o closer) y cuotas. Registras cada pago, ves la barra de lo cobrado y corriges errores con doble toque. En el Resumen: **Vendido · Te queda · Cobrado · Por cobrar**. La moneda la pones tú (`MONEDA`). |
+| Gente que escribe «+3001234567»: pone el + pero no el 57. Se guardaba así y no le llegaba ningún WhatsApp. | Si es un celular de tu país, se corrige solo, **también en los leads que ya tenías** (queda en su historia). Si el número puede ser de varios países, la pestaña Hoy y la ficha te muestran los posibles y eliges con un toque. |
+| Con miles de eventos guardados, una consulta podía gastarse el cupo diario gratis de la base de datos (nos pasó). | Índices nuevos en la base de datos. No tienes que hacer nada: se crean solos al desplegar. |
+
+> ¿Ya lo tenías instalado? Actualízalo (abajo está cómo): las tablas nuevas de ventas y pagos se crean solas y tus leads no se tocan.
+
+<p>
+  <img src="docs/hoy.png" alt="Pestaña Hoy: agenda del día, mensajes de seguimiento que tocan y pendientes" width="100%">
+</p>
+<p>
+  <img src="docs/tablero.png" alt="Tablero: el embudo en columnas, con tarjetas que se arrastran" width="100%">
+</p>
+<p><img src="docs/venta.png" alt="Ficha del lead: venta en 3 cuotas con lo cobrado y lo que falta" width="300"></p>
 
 ## Instalación
 
@@ -151,6 +177,7 @@ En `wrangler.jsonc`, sección `vars`:
 | `BRAND_COLOR` | El color de todo el panel (hex) | `"#5da2e8"` |
 | `TIMEZONE` | Tu zona horaria ("hoy" y las citas en TU hora) | `"America/Mexico_City"` |
 | `PAIS_TELEFONO` | Indicativo de tu país, para completar los WhatsApp sin él | `"52"` |
+| `MONEDA` | En qué moneda vendes (sale en ventas y cobros) | `"COP"`, `"MXN"`, `"USD"` |
 | `AVISOS` | Cuándo te aviso: `"nuevo,agendo"`, `"agendo"` o `"no"` | `"agendo"` |
 | `AVISO_REMITENTE` | Remitente verificado en Brevo (vacío = tu mismo correo) | `"contacto@tunegocio.com"` |
 | `BREVO_LISTA_ID` | Opcional: cada lead con correo entra a esa lista de Brevo (tu secuencia de bienvenida) | `"3"` |
@@ -163,7 +190,9 @@ Cambias, corres `npx wrangler deploy`, y la Torre se actualiza sola.
 
 **¿De verdad es gratis?** Sí. Workers gratis: 100.000 visitas/día. Base de datos D1 gratis: 5 millones de lecturas/día. Brevo gratis: 300 correos/día. Para un CRM personal, eso es prácticamente infinito.
 
-**Ya tenía leads guardados sin el +57, ¿qué pasa con ellos?** Nada malo: la Torre y los avisos les completan el indicativo al mostrarlos cuando no hay duda. Los que no se pueden deducir salen con el aviso de "confírmalo".
+**Ya tenía leads guardados sin el +57, ¿qué pasa con ellos?** Desde la v1.3, cada vez que abres la pestaña **Hoy** el CRM revisa la base: los celulares de tu país se corrigen solos (queda en la historia de cada lead) y los que pueden ser de otro país te aparecen con un botón por país para que elijas.
+
+**¿La pestaña Hoy me escribe a mis leads?** No. Solo te muestra a quién escribirle y por qué; tú le escribes con el botón verde. Lo único que guarda sola es el WhatsApp corregido cuando no hay duda.
 
 **No me llegan los avisos, ¿qué reviso?** Abre el lead en la Torre y mira su **Historia**: dice "Te avisé por correo" o por qué no salió (casi siempre es la clave de Brevo mal copiada o el remitente sin verificar). Revisa también la carpeta de spam.
 
@@ -172,7 +201,7 @@ Cambias, corres `npx wrangler deploy`, y la Torre se actualiza sola.
 npx wrangler d1 execute imperio-crm-db --remote --command "DELETE FROM config WHERE key IN ('torre_key_hash','torre_key_salt')"
 ```
 
-**¿Puedo cambiar el plan de seguimiento?** Sí: son dos listas al principio del script de la Torre (`PLAN` en `src/torre.ts`), con el día y el propósito de cada toque. Cámbialas y despliega.
+**¿Puedo cambiar el plan de seguimiento?** Sí: es la lista `PLAN` al principio de `src/torre.ts`, con el día y el propósito de cada toque. Cámbiala y despliega: la ficha, el tablero y la pestaña Hoy usan esa misma lista.
 
 **¿Cómo lo actualizo cuando salga versión nueva?** Pídele a Claude: *"actualiza mi Imperio CRM con la última versión del repo"* (el prompt completo está al final de [`INSTALA-CON-CLAUDE.md`](INSTALA-CON-CLAUDE.md)). O a mano: `git pull` + `npx wrangler deploy`. Tus leads no se tocan: viven en tu base de datos, no en el código.
 
