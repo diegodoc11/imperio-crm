@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS leads (
   UNIQUE (channel, external_id)
 );
 
--- Conversaciones (por si luego conectas WhatsApp/Instagram, o para notas con historia)
+-- Conversaciones: el texto de cada mensaje (los de WhatsApp llevan además una fila en `wa_mensajes`)
 CREATE TABLE IF NOT EXISTS messages (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   lead_id    INTEGER NOT NULL,
@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS events (
   FOREIGN KEY (lead_id) REFERENCES leads(id)
 );
 
--- Configuración interna del CRM (aquí vive tu clave de la Torre, cifrada con hash)
+-- Configuración interna del CRM (aquí vive tu clave de la Torre, cifrada con hash, y qué número de
+-- WhatsApp conectaste; tu llave de YCloud NO está aquí: es un secreto de Cloudflare)
 CREATE TABLE IF NOT EXISTS config (
   key        TEXT PRIMARY KEY,
   value      TEXT NOT NULL,
@@ -82,6 +83,47 @@ CREATE TABLE IF NOT EXISTS pagos (
   FOREIGN KEY (venta_id) REFERENCES ventas(id)
 );
 
+-- Chats de WhatsApp (v1.4). `chats`: una fila por persona, con su último mensaje y hasta cuándo puedes responderle.
+CREATE TABLE IF NOT EXISTS chats (
+  lead_id       INTEGER PRIMARY KEY,
+  ult_id        INTEGER NOT NULL DEFAULT 0,   -- último mensaje (messages.id)
+  ult_rol       TEXT NOT NULL,                -- 'user' (te escribió) | 'assistant' (le escribiste)
+  ult_via       TEXT,                         -- 'cliente' | 'crm' | 'celular' | 'api'
+  ult_texto     TEXT,
+  ult_at        TEXT NOT NULL,
+  entrante_at   TEXT,                         -- su último mensaje: desde ahí corren las 24 horas
+  sin_responder INTEGER NOT NULL DEFAULT 0,   -- 1 = te escribió y nadie le ha respondido
+  destino       TEXT,                         -- el número al que se le responde
+  bsuid         TEXT,                         -- su identificador, si esconde su número
+  FOREIGN KEY (lead_id) REFERENCES leads(id)
+);
+
+-- Los datos de WhatsApp de cada mensaje (el texto está en `messages`).
+CREATE TABLE IF NOT EXISTS wa_mensajes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL,
+  lead_id    INTEGER NOT NULL,
+  wamid      TEXT,                            -- id del mensaje en WhatsApp
+  ycloud_id  TEXT,                            -- id del mensaje en YCloud
+  externo    TEXT,                            -- id que le puso el CRM al enviarlo (para no mandarlo dos veces)
+  via        TEXT NOT NULL,                   -- 'cliente' | 'crm' | 'celular' | 'api'
+  tipo       TEXT NOT NULL DEFAULT 'text',    -- text | image | audio | video | document | ... | borrado
+  estado     TEXT,                            -- enviando | accepted | sent | delivered | read | failed | dudoso (no se supo si salió)
+  error      TEXT,
+  media      TEXT,                            -- JSON: dónde está la foto, el audio o el documento
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (message_id) REFERENCES messages(id),
+  FOREIGN KEY (lead_id) REFERENCES leads(id)
+);
+
+-- Contactos personales que sacaste del CRM con «Es personal».
+CREATE TABLE IF NOT EXISTS wa_ignorados (
+  telefono   TEXT PRIMARY KEY,
+  bsuid      TEXT,
+  nombre     TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_lead ON messages(lead_id);
 CREATE INDEX IF NOT EXISTS idx_events_lead   ON events(lead_id);
 CREATE INDEX IF NOT EXISTS idx_events_lead_type    ON events(lead_id, type);     -- v1.3: "el último resultado de este lead"
@@ -90,3 +132,16 @@ CREATE INDEX IF NOT EXISTS idx_leads_status  ON leads(status);
 CREATE INDEX IF NOT EXISTS idx_leads_channel ON leads(channel, external_id);
 CREATE INDEX IF NOT EXISTS idx_ventas_lead   ON ventas(lead_id);
 CREATE INDEX IF NOT EXISTS idx_pagos_venta   ON pagos(venta_id);
+-- v1.4: buscar a alguien por su número y guardar mensajes sin recorrer tablas enteras
+CREATE INDEX IF NOT EXISTS idx_leads_phone   ON leads(phone);
+CREATE INDEX IF NOT EXISTS idx_leads_tel_fin ON leads(substr(replace(replace(replace(replace(replace(phone,' ',''),'-',''),'(',''),')',''),'.',''),-7));
+CREATE INDEX IF NOT EXISTS idx_chats_ult     ON chats(ult_at);
+CREATE INDEX IF NOT EXISTS idx_chats_pend    ON chats(entrante_at) WHERE sin_responder = 1;
+CREATE INDEX IF NOT EXISTS idx_chats_destino ON chats(destino);
+CREATE INDEX IF NOT EXISTS idx_chats_bsuid   ON chats(bsuid) WHERE bsuid IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_wamid   ON wa_mensajes(wamid)     WHERE wamid IS NOT NULL;     -- un mensaje nunca se guarda dos veces
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_ycloud  ON wa_mensajes(ycloud_id) WHERE ycloud_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_externo ON wa_mensajes(externo)   WHERE externo IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wa_msg        ON wa_mensajes(message_id);
+CREATE INDEX IF NOT EXISTS idx_wa_lead       ON wa_mensajes(lead_id);
+CREATE INDEX IF NOT EXISTS idx_wa_ign_bsuid  ON wa_ignorados(bsuid) WHERE bsuid IS NOT NULL;

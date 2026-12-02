@@ -5,24 +5,36 @@
 //  - POST /lead      : captura un lead (desde tu landing, formulario o agenda)
 //  - GET  /lead/:id  : ficha completa de un lead (requiere tu clave)
 //  - /torre          : Torre de Control — el panel visual (torre.ts):
-//                      Hoy · Resumen · Tablero, la ficha de cada lead, ventas y cobros
+//                      Hoy · Chats · Resumen · Tablero, la ficha de cada lead, ventas y cobros
 //  - Avisos a tu correo cuando llega un lead o agenda (avisos.ts)
+//  - POST /webhook/ycloud : tus mensajes de WhatsApp, si lo conectas (whatsapp.ts)
 //
 //  Las tablas de la base de datos se crean SOLAS la primera vez.
 //  No hay que correr migraciones ni pegar SQL en ningún lado.
 // ============================================================
 
 import {
-  json, texto, escapeHtml, upsertLead, getLeadContext, registrarEvento, ultimaCita, normalizarTelefono, paisTelefono,
-  ESTADOS_VALIDOS, RANGO, VERSION, type Cita, type Env,
+  json, texto, escapeHtml, upsertLead, adoptarLeadDeWhatsApp, getLeadContext, registrarEvento, ultimaCita, normalizarTelefono, paisTelefono,
+  ESTADOS_VALIDOS, FIN_TELEFONO, RANGO, VERSION, type Cita, type Env,
 } from "./crm";
 import { handleTorre, torreAuthorized } from "./torre";
+import { webhookYCloud, RUTA_WEBHOOK } from "./whatsapp";
 import { enviarAviso, avisoActivo, suscribirEnLista, type TipoAviso } from "./avisos";
 
 // ---------- Las tablas se crean solas (una vez por arranque) ----------
 let tablasListas: Promise<void> | null = null;
 
+// Cámbialo cuando agregues una tabla o un índice: así se crean en la próxima visita (y no se revisan
+// todas en cada arranque, que gasta consultas del cupo gratis).
+const ESQUEMA = "1.4";
+
 async function crearTablas(env: Env): Promise<void> {
+  try {
+    const r = await env.DB.prepare("SELECT value FROM config WHERE key = 'esquema'").first<{ value: string }>();
+    if (r?.value === ESQUEMA) return;
+  } catch {
+    // Primera vez: todavía no existe la tabla config.
+  }
   await env.DB.batch([
     env.DB.prepare(
       `CREATE TABLE IF NOT EXISTS leads (
@@ -89,6 +101,50 @@ async function crearTablas(env: Env): Promise<void> {
         FOREIGN KEY (venta_id) REFERENCES ventas(id)
       )`
     ),
+    // v1.4: los chats de WhatsApp. `chats` tiene una fila por persona (su último mensaje y hasta cuándo
+    // puedes responderle); el texto de cada mensaje va en `messages` y sus datos de WhatsApp en `wa_mensajes`.
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS chats (
+        lead_id       INTEGER PRIMARY KEY,
+        ult_id        INTEGER NOT NULL DEFAULT 0,
+        ult_rol       TEXT NOT NULL,
+        ult_via       TEXT,
+        ult_texto     TEXT,
+        ult_at        TEXT NOT NULL,
+        entrante_at   TEXT,
+        sin_responder INTEGER NOT NULL DEFAULT 0,
+        destino       TEXT,
+        bsuid         TEXT,
+        FOREIGN KEY (lead_id) REFERENCES leads(id)
+      )`
+    ),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS wa_mensajes (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER NOT NULL,
+        lead_id    INTEGER NOT NULL,
+        wamid      TEXT,
+        ycloud_id  TEXT,
+        externo    TEXT,
+        via        TEXT NOT NULL,
+        tipo       TEXT NOT NULL DEFAULT 'text',
+        estado     TEXT,
+        error      TEXT,
+        media      TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (message_id) REFERENCES messages(id),
+        FOREIGN KEY (lead_id) REFERENCES leads(id)
+      )`
+    ),
+    // Contactos personales que sacaste del CRM con «Es personal».
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS wa_ignorados (
+        telefono   TEXT PRIMARY KEY,
+        bsuid      TEXT,
+        nombre     TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`
+    ),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_lead ON messages(lead_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_lead   ON events(lead_id)`),
     // v1.3: con muchos eventos, buscar "el último resultado de este lead" o "lo de hoy" sin
@@ -99,6 +155,21 @@ async function crearTablas(env: Env): Promise<void> {
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_leads_channel ON leads(channel, external_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_ventas_lead   ON ventas(lead_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_pagos_venta   ON pagos(venta_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_leads_phone   ON leads(phone)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_leads_tel_fin ON leads(${FIN_TELEFONO})`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_chats_ult     ON chats(ult_at)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_chats_pend    ON chats(entrante_at) WHERE sin_responder = 1`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_chats_destino ON chats(destino)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_chats_bsuid   ON chats(bsuid) WHERE bsuid IS NOT NULL`),
+    // Únicos y solo con los que tienen dato: un mensaje nunca se guarda dos veces, y saber si ya está lee
+    // 3 filas y no toda la tabla.
+    env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_wamid   ON wa_mensajes(wamid)     WHERE wamid IS NOT NULL`),
+    env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_ycloud  ON wa_mensajes(ycloud_id) WHERE ycloud_id IS NOT NULL`),
+    env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_externo ON wa_mensajes(externo)   WHERE externo IS NOT NULL`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_msg        ON wa_mensajes(message_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_lead       ON wa_mensajes(lead_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_ign_bsuid  ON wa_ignorados(bsuid) WHERE bsuid IS NOT NULL`),
+    env.DB.prepare(`INSERT INTO config (key, value) VALUES ('esquema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(ESQUEMA),
   ]);
 }
 
@@ -141,6 +212,11 @@ export default {
         return await handleTorre(request, env, pathname);
       }
 
+      // ---- Tus mensajes de WhatsApp (los entrega YCloud) ----
+      if (pathname === RUTA_WEBHOOK && request.method === "POST") {
+        return await webhookYCloud(request, env);
+      }
+
       // ---- Captura de leads ----
       if (pathname === "/lead" && request.method === "POST") {
         return await handleLeadCapture(request, env, ctx);
@@ -177,6 +253,8 @@ async function handleLeadCapture(request: Request, env: Env, ctx: ExecutionConte
   const previo = await env.DB.prepare("SELECT id, status FROM leads WHERE channel = ? AND external_id = ?")
     .bind(channel, externalId)
     .first<{ id: number; status: string }>();
+  // ¿Ya te había escrito por WhatsApp? Es la misma persona: conserva su chat y no se duplica.
+  await adoptarLeadDeWhatsApp(env, channel, externalId, phone, previo?.id ?? null);
   const lead = await upsertLead(env, {
     channel,
     externalId,

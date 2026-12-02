@@ -1,8 +1,8 @@
 {
   "name": "imperio-crm",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
-  "description": "Imperio CRM — tu CRM propio, gratis, en tu cuenta de Cloudflare. Captura leads desde tu landing, te avisa al correo con su WhatsApp y te los muestra en una Torre de Control visual. Sin mensualidades.",
+  "description": "Imperio CRM — tu CRM propio, gratis, en tu cuenta de Cloudflare. Captura leads desde tu landing, te avisa al correo con su WhatsApp, te deja responder sus chats y te los muestra en una Torre de Control visual. Sin mensualidades.",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

@@ -51,7 +51,18 @@ Hazlo tú por mí, explicándome cada paso en español sencillo (no soy programa
        DELETE FROM events WHERE lead_id IN (SELECT id FROM leads WHERE external_id LIKE 'test_%');
        DELETE FROM leads WHERE external_id LIKE 'test_%';
 
-9. Al final entrégame:
+9. Pregúntame si quiero conectar mi WhatsApp para leer y responder mis chats desde el
+   CRM (es opcional y lo puedo hacer otro día). Si digo que sí, guíame con la sección
+   "Conecta tu WhatsApp" del README, un paso a la vez:
+   - Primero confirma que uso WhatsApp Business en el celular.
+   - Los pasos en YCloud y el código QR los hago yo. Tú me dices qué tocar.
+   - La llave YCLOUD_API_KEY la pego yo en Cloudflare (Workers y Pages → mi CRM →
+     Configuración → Variables y secretos → Agregar, tipo Secreto). No me la pidas por el
+     chat ni la escribas en ningún archivo.
+   - Luego entro a la Torre → Chats → «Ya la guardé, seguir» → Conectar, y le pido a
+     alguien que me escriba para ver que el mensaje aparece.
+
+10. Al final entrégame:
    - El link de mi Torre de Control para guardarlo en favoritos.
    - El archivo ejemplos/formulario.html adaptado con MI URL y MI país, listo para mi landing.
    - Si uso cal.com: ejemplos/agenda-calcom.html con MI URL, MI link de cal.com y MI país.
@@ -67,12 +78,20 @@ Abre Claude Code en la carpeta de tu CRM y pégale esto:
 ```text
 Actualiza mi Imperio CRM con la última versión de https://github.com/diegodoc11/imperio-crm
 
-- Trae los cambios del repo sin perder MI configuración de wrangler.jsonc
-  (database_id, BUSINESS_NAME, BRAND_COLOR, TIMEZONE, PAIS_TELEFONO). Agrega las
-  variables nuevas que falten y pregúntame lo que necesites (por ejemplo, mi país
-  o en qué moneda vendo para MONEDA).
+- Si esta carpeta no tiene mi CRM porque lo instalé con el botón de Cloudflare, mi copia
+  está en MI GitHub: descárgala primero. Al terminar, sube el cambio a mi GitHub:
+  Cloudflare la despliega sola.
+- Trae los cambios del repo sin perder MI configuración de wrangler.jsonc: name,
+  database_id y todas mis vars (BUSINESS_NAME, BRAND_COLOR, TIMEZONE, PAIS_TELEFONO,
+  MONEDA, AVISOS...). Si cambia el name o el database_id, mi CRM quedaría vacío: no los
+  toques. Agrega las variables nuevas que falten y pregúntame lo que necesites (por
+  ejemplo, mi país o en qué moneda vendo).
+- Si cambié algo del código por mi cuenta, dímelo y consérvalo.
 - Despliega con `npx wrangler deploy` y confirma que /health responde con la versión nueva.
 - Si la versión trae avisos al correo y yo no los tengo activos, guíame para activarlos.
+- Si la versión trae la pestaña Chats y no he conectado mi WhatsApp, pregúntame si quiero
+  conectarlo. Si digo que sí, guíame con la sección "Conecta tu WhatsApp" del README. La
+  llave YCLOUD_API_KEY la pego yo en Cloudflare: no me la pidas por el chat.
 - Mis leads no se tocan: viven en la base de datos, no en el código.
 ```
 

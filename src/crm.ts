@@ -1,10 +1,11 @@
 // ============================================================
 //  IMPERIO CRM · Piezas compartidas
 //  El tipo Env, los helpers de base de datos y utilidades que
-//  usan el Worker (index.ts), la Torre (torre.ts) y los avisos (avisos.ts).
+//  usan el Worker (index.ts), la Torre (torre.ts), los avisos (avisos.ts)
+//  y los chats de WhatsApp (whatsapp.ts).
 // ============================================================
 
-export const VERSION = "1.3.0";
+export const VERSION = "1.4.0";
 
 export interface Env {
   DB: D1Database;
@@ -20,6 +21,9 @@ export interface Env {
   AVISO_REMITENTE?: string; // remitente verificado en Brevo (si está vacío, usa AVISO_EMAIL)
   AVISOS?: string; // cuándo avisarte: "nuevo,agendo" (por defecto) · "agendo" · "no"
   BREVO_LISTA_ID?: string; // opcional: id de tu lista de Brevo para meter ahí a cada lead con correo
+  // ---- Chats de WhatsApp (opcional, por YCloud) ----
+  YCLOUD_API_KEY?: string; // secreto: la llave de TU cuenta de YCloud
+  YCLOUD_API?: string; // solo para pruebas: otra dirección en vez de https://api.ycloud.com/v2
 }
 
 export const json = (data: unknown, status = 200) =>
@@ -197,6 +201,32 @@ export function normalizarTelefono(raw: unknown, pais = "57"): string | null {
   return diagnosticarTelefono(raw, pais).telefono;
 }
 
+// El mismo celular se puede escribir de dos formas en tres países, y WhatsApp usa una u otra:
+// México (+52 / +521), Argentina (+54 / +549) y Brasil (con o sin el 9). Sin esto, quien dejó sus
+// datos en tu formulario y luego te escribe por WhatsApp quedaría como dos personas distintas.
+export function variantesTelefono(e164: string): string[] {
+  const v = new Set<string>([e164]);
+  let m: RegExpMatchArray | null;
+  if ((m = e164.match(/^\+521(\d{10})$/))) v.add("+52" + m[1]);
+  else if ((m = e164.match(/^\+52(\d{10})$/))) v.add("+521" + m[1]);
+  else if ((m = e164.match(/^\+549(\d{10})$/))) v.add("+54" + m[1]);
+  else if ((m = e164.match(/^\+54(\d{10})$/))) v.add("+549" + m[1]);
+  else if ((m = e164.match(/^\+55(\d{2})9(\d{8})$/))) v.add("+55" + m[1] + m[2]);
+  else if ((m = e164.match(/^\+55(\d{2})(\d{8})$/))) v.add("+55" + m[1] + "9" + m[2]);
+  return [...v];
+}
+
+// La forma que guarda el CRM: México sin el 1 (así también la usan los formularios).
+export function telefonoCanonico(e164: string): string {
+  const m = e164.match(/^\+521(\d{10})$/);
+  return m ? "+52" + m[1] : e164;
+}
+
+// Las últimas 7 cifras de un número, escrito como sea ("300 123-4567"). Tiene su propio índice (index.ts):
+// así buscar por número no recorre todos tus leads. Si lo cambias aquí, cámbialo también en schema.sql.
+export const FIN_TELEFONO =
+  "substr(replace(replace(replace(replace(replace(phone,' ',''),'-',''),'(',''),')',''),'.',''),-7)";
+
 // Guarda el número bueno en la ficha y lo deja en la historia (evento `telefono_corregido`).
 export async function aplicarTelefono(
   env: Env, leadId: number, telefono: string, por: "automatico" | "torre", motivo = ""
@@ -317,6 +347,38 @@ export async function upsertLead(env: Env, i: UpsertInput): Promise<{ id: number
   return row;
 }
 
+// Alguien te escribió primero por WhatsApp (ya es un lead) y después llena tu formulario, o lo agregas
+// a mano: es la MISMA persona. No se duplica: conserva su chat y queda con los datos del formulario.
+// `yaExiste` = el id del lead que ya tiene ese correo en ese canal (si lo hay): ahí se juntan las dos fichas.
+export async function adoptarLeadDeWhatsApp(
+  env: Env, channel: string, externalId: string, phone: string | null, yaExiste: number | null
+): Promise<void> {
+  if (!phone || !phone.startsWith("+") || channel === "whatsapp") return;
+  const v = variantesTelefono(phone);
+  // Si lo habías quitado por «personal» y ahora deja sus datos, vuelve a guardarse.
+  await env.DB.prepare(`DELETE FROM wa_ignorados WHERE telefono IN (${v.map(() => "?").join(",")})`).bind(...v).run();
+  const l = await env.DB.prepare(
+    `SELECT id, status, notes FROM leads WHERE phone IN (${v.map(() => "?").join(",")}) AND channel = 'whatsapp' ORDER BY last_seen DESC LIMIT 1`
+  ).bind(...v).first<{ id: number; status: string; notes: string | null }>();
+  if (!l || l.id === yaExiste) return;
+  if (!yaExiste) {
+    await env.DB.prepare("UPDATE OR IGNORE leads SET channel = ?, external_id = ? WHERE id = ?").bind(channel, externalId, l.id).run();
+    return;
+  }
+  // Ya había otra ficha con ese correo: su chat, su historia y sus ventas pasan a esa ficha.
+  const a = await env.DB.prepare("SELECT l.status, c.lead_id AS chat FROM leads l LEFT JOIN chats c ON c.lead_id = l.id WHERE l.id = ?")
+    .bind(yaExiste).first<{ status: string; chat: number | null }>();
+  if (!a || a.chat) return; // ya tiene un chat con otro número: se dejan separadas
+  const temprano = ["nuevo", "curioso", "tibio", "caliente"];
+  await env.DB.batch([
+    ...["messages", "events", "ventas", "wa_mensajes", "chats"].map((t) =>
+      env.DB.prepare(`UPDATE ${t} SET lead_id = ? WHERE lead_id = ?`).bind(yaExiste, l.id)),
+    env.DB.prepare("UPDATE leads SET status = ?, notes = COALESCE(NULLIF(notes, ''), ?) WHERE id = ?")
+      .bind(temprano.includes(a.status) && l.status !== "nuevo" ? l.status : a.status, l.notes, yaExiste),
+    env.DB.prepare("DELETE FROM leads WHERE id = ?").bind(l.id),
+  ]);
+}
+
 export async function registrarEvento(env: Env, leadId: number, type: string, payload?: unknown): Promise<void> {
   await env.DB.prepare("INSERT INTO events (lead_id, type, payload) VALUES (?, ?, ?)")
     .bind(leadId, type, payload === undefined ? null : JSON.stringify(payload))
@@ -354,12 +416,13 @@ export function citaLegible(c: Cita | null, tz: string): string | null {
   return c.texto ? `${c.texto} (como la escribió el lead)` : null;
 }
 
-// Ficha completa de un lead (datos + conversación).
+// Ficha completa de un lead (datos + conversación). Los últimos 300 mensajes: la conversación
+// completa, por partes, está en la pestaña «Chats».
 export async function getLeadContext(env: Env, id: number) {
   const lead = await env.DB.prepare("SELECT * FROM leads WHERE id = ?").bind(id).first();
   if (!lead) return null;
   const msgs = await env.DB.prepare(
-    "SELECT role, content, created_at FROM messages WHERE lead_id = ? ORDER BY id ASC"
+    "SELECT role, content, created_at FROM (SELECT id, role, content, created_at FROM messages WHERE lead_id = ? ORDER BY id DESC LIMIT 300) ORDER BY id ASC"
   )
     .bind(id)
     .all();

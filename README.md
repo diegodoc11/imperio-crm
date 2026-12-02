@@ -2,7 +2,7 @@
 
 **Tu CRM propio, gratis para siempre, en tu propia cuenta de Cloudflare.**
 
-Deja de pagarle mensualidad a un CRM. Este es el mismo CRM que usamos en [Imperio](https://www.instagram.com/soydiegoosorio): captura los leads de tu landing, te avisa al correo con el WhatsApp de cada uno, te muestra todo en una Torre de Control visual y vive en TU cuenta. Tus datos son tuyos y nadie te puede subir el precio.
+Deja de pagarle mensualidad a un CRM. Este es el mismo CRM que usamos en [Imperio](https://www.instagram.com/soydiegoosorio): captura los leads de tu landing, te avisa al correo con el WhatsApp de cada uno, te deja leer y responder sus chats, te muestra todo en una Torre de Control visual y vive en TU cuenta. Tus datos son tuyos y nadie te puede subir el precio.
 
 ![Torre de Control](docs/torre.png)
 
@@ -11,16 +11,17 @@ Deja de pagarle mensualidad a un CRM. Este es el mismo CRM que usamos en [Imperi
 - 📥 **Captura de leads** desde cualquier landing, formulario o agenda (`POST /lead`), con atribución UTM: sabrás qué anuncio trajo a cada persona.
 - 📧 **Aviso a tu correo al instante** cuando llega un lead o cuando agenda: nombre, WhatsApp, correo, de qué anuncio vino, sus respuestas y un botón verde para escribirle por WhatsApp.
 - 💬 **WhatsApp a un clic**: el número queda con el indicativo de su país (+57...) aunque lo hayan escrito sin él, y la ficha tiene el botón para escribirle con el saludo ya escrito.
+- 🗨️ **Chats** (opcional): conectas tu WhatsApp Business y lees y respondes a tus leads sin salir del CRM, con tu mismo número. Tu celular sigue funcionando igual. [Así se conecta](#-conecta-tu-whatsapp-opcional).
 - 📅 **Citas en TU hora**: si un lead de Venezuela agenda a las 4 p. m. de allá, tú lo ves a las 3 p. m. de Bogotá.
-- 🗼 **Torre de Control** con 3 pestañas: **Hoy** (lo que tienes que hacer hoy), **Resumen** (leads por día, embudo por temperatura, canales, campañas y ventas) y **Tablero** (el embudo en columnas, arrastrando tarjetas).
-- ☀️ **Hoy**: tus citas del día, a quién le toca mensaje de seguimiento, los calificados que no agendan, los que no asistieron, las citas que pasaron sin que marcaras qué pasó y los cobros atrasados. Cada uno con su botón de WhatsApp.
+- 🗼 **Torre de Control** con 4 pestañas: **Hoy** (lo que tienes que hacer hoy), **Chats** (tus conversaciones de WhatsApp), **Resumen** (leads por día, embudo por temperatura, canales, campañas y ventas) y **Tablero** (el embudo en columnas, arrastrando tarjetas).
+- ☀️ **Hoy**: tus citas del día, los chats sin responder, a quién le toca mensaje de seguimiento, los calificados que no agendan, los que no asistieron, las citas que pasaron sin que marcaras qué pasó y los cobros atrasados. Cada uno con su botón de WhatsApp.
 - 🗂️ **Tablero**: Curiosos → Calificados → Agendó → Seguimiento → Compró → Fuera. Arrastras la tarjeta (también con el dedo en el celular) y, si te equivocas, «Deshacer».
 - 📞 **Después de la llamada**: marcas qué pasó (compró, seguimiento, no calificado, no asistió) y dejas tu nota. Si queda en seguimiento, la ficha te arma el **plan de 6 toques en 14 días** con las fechas de cada mensaje.
 - 💰 **Ventas y cobros**: precio, comisiones y cuotas de cada venta; registras cada pago y ves cuánto te falta cobrar.
 - ✍️ **Gestión manual**: agrega leads a mano, cambia su estado, guarda notas de cada uno.
 - 🔐 **Tu clave, tus datos**: la primera vez que abres la Torre creas tu clave. Nadie más entra.
 - 🎨 **Tu marca**: pon el nombre de tu negocio y tu color en 2 líneas de configuración y el panel entero cambia solo.
-- 💸 **Costo: $0/mes.** El plan gratis de Cloudflare aguanta 100.000 visitas al día y Brevo manda 300 correos al día gratis. A un negocio que arranca le sobra por años. Ni tarjeta de crédito piden.
+- 💸 **Costo: $0/mes.** El plan gratis de Cloudflare aguanta 100.000 visitas al día y Brevo manda 300 correos al día gratis. A un negocio que arranca le sobra por años. Ni tarjeta de crédito piden. Los chats también empiezan gratis: Meta regala 1.000 respuestas al mes por número.
 
 ## 🆕 Novedades v1.1 · lo que aprendimos con leads reales
 
@@ -79,6 +80,25 @@ Con más leads entrando cada semana, el problema dejó de ser capturarlos: era s
 </p>
 <p><img src="docs/venta.png" alt="Ficha del lead: venta en 3 cuotas con lo cobrado y lo que falta" width="300"></p>
 
+## 🆕 Novedades v1.4 · tus chats, junto a tus leads
+
+Los leads estaban en el CRM y las conversaciones en el celular. Ahora están en el mismo lugar.
+
+| Lo que pasaba | Cómo quedó |
+|---|---|
+| Para saber en qué ibas con un lead, tenías que buscar su chat en el celular. | Pestaña **Chats**: lees y respondes tu WhatsApp Business desde el CRM, con tu mismo número. Ves fotos, audios y documentos, y cada chat queda pegado a la ficha del lead. |
+| Se te quedaban mensajes sin responder. | Un **punto rojo** marca a quien te escribió y nadie le ha respondido. Si pasan 30 minutos, también sale de primero en **Hoy**, con las horas que te quedan para responderle. |
+| Lo que respondías desde el celular no quedaba en el CRM. | Lo que escribes en tu celular **también aparece aquí**, y lo que escribes aquí aparece en tu celular. |
+| La misma persona quedaba dos veces: una por el formulario y otra por WhatsApp. | El CRM las **junta por el número**, aunque una vez lo haya escrito sin el indicativo. |
+| Con ese número también hablas con tu familia. | Tú decides si se guarda a quien te escribe por primera vez. Y con **«Es personal»** sacas a alguien del CRM. |
+
+> **¿Ya lo tenías instalado y no ves «Chats»?** Es que tienes una versión anterior. [Actualízalo](INSTALA-CON-CLAUDE.md#ya-lo-tenías-instalado-actualízalo-a-la-última-versión) y la pestaña aparece sola. Tus leads no se tocan.
+
+<p>
+  <img src="docs/chats.png" alt="Pestaña Chats: tus conversaciones de WhatsApp dentro del CRM" width="100%">
+</p>
+<p><img src="docs/chats-celular.png" alt="El mismo chat desde el celular" width="300"></p>
+
 ## Instalación
 
 > Solo necesitas una cuenta gratis de Cloudflare: [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up) (2 minutos, sin tarjeta).
@@ -91,6 +111,7 @@ Con más leads entrando cada semana, el problema dejó de ser capturarlos: era s
 2. Cloudflare crea tu copia del CRM **con tu propia base de datos**, todo solo.
 3. Al terminar, abre `https://imperio-crm.TU-SUBDOMINIO.workers.dev/torre` y **crea tu clave de acceso**.
 4. (Recomendado) Activa los [avisos a tu correo](#-activa-los-avisos-a-tu-correo-5-minutos-gratis).
+5. (Opcional) [Conecta tu WhatsApp](#-conecta-tu-whatsapp-opcional) para responder desde el CRM.
 
 Listo. Ya tienes CRM propio.
 
@@ -133,6 +154,26 @@ Tres cosas que aprendimos:
 - Por defecto el aviso sale desde tu mismo correo. Si tienes un dominio propio verificado en Brevo (ej. `contacto@tunegocio.com`), ponlo en `AVISO_REMITENTE` y llega todavía mejor.
 
 ¿Muchos leads al día? Pon `AVISOS` en `"agendo"` y solo te llega correo cuando alguien agenda.
+
+## 💬 Conecta tu WhatsApp (opcional)
+
+Lees y respondes tus chats desde el CRM, con tu mismo número. Tu celular sigue funcionando igual. Se hace una sola vez, con [YCloud](https://www.ycloud.com), la empresa que une tu WhatsApp con el CRM (crear la cuenta es gratis).
+
+1. **Ten WhatsApp Business en tu celular.** Es la app gratis para negocios (versión 2.24.17 o más nueva). Con el WhatsApp normal no funciona.
+2. **Crea tu cuenta** en [ycloud.com](https://www.ycloud.com).
+3. **Conecta tu número en YCloud**: WhatsApp → WhatsApp accounts → Create Channel → **WhatsApp Business APP Coexistence** → **Connect by QR code**. Escribe el nombre legal de tu negocio (Meta puede pedirte papeles para verificarlo). Si no tienes página web, marca *My business does not have a website or profile page*. Luego escanea el código con tu celular.
+4. **Copia tu llave** en YCloud: Developers → API key. Toca el ojo para verla (te pide activar la verificación en dos pasos).
+5. **Guárdala en Cloudflare**: [dash.cloudflare.com](https://dash.cloudflare.com) → **Workers y Pages** → tu CRM → **Configuración** → **Variables y secretos** → **Agregar**, tipo **Secreto**, nombre `YCLOUD_API_KEY`. O por consola: `npx wrangler secret put YCLOUD_API_KEY`. No se la mandes a nadie ni la subas a GitHub.
+6. **Elige tu número**: abre tu Torre → **Chats** → «Ya la guardé, seguir» → **Conectar**. Pídele a alguien que te escriba y mira cómo aparece.
+
+Lo que debes saber:
+- **24 horas.** WhatsApp deja responder desde el CRM hasta 24 horas después del último mensaje de esa persona. El chat te dice hasta qué hora. Después le escribes desde tu celular: el botón **Abrir en WhatsApp** te lleva.
+- **Costo.** Meta regala 1.000 respuestas al mes por número. Después cobra cada una por tu cuenta de YCloud ([precios](https://www.ycloud.com/price)). Lo que escribes desde tu celular es gratis.
+- **Los chats empiezan el día que conectas.** Los de antes siguen en tu celular. Los grupos no entran.
+- **Las fotos y los audios** se ven hasta 7 días. Después quedan en tu celular.
+- **Nadie responde por ti.** No es un robot: tú lees y tú respondes.
+- **¿YCloud no te deja conectar el número?** Si es nuevo, úsalo unos días y vuelve a intentar. Si estaba en otra plataforma, pídeles que lo suelten.
+- **No dejes de usar la app** en tu celular: si pasa mucho tiempo sin abrirse, o cambias de celular, Meta puede soltar el número y te toca conectarlo otra vez.
 
 ## Conecta tu landing
 
@@ -188,7 +229,9 @@ Cambias, corres `npx wrangler deploy`, y la Torre se actualiza sola.
 
 **¿Se lo puedo pasar a alguien más?** Sí, para eso está. Mándale el link de este repo: cada persona lo instala en SU propia cuenta de Cloudflare, con su propia base de datos y su propia clave. Nadie ve los leads de nadie.
 
-**¿De verdad es gratis?** Sí. Workers gratis: 100.000 visitas/día. Base de datos D1 gratis: 5 millones de lecturas/día. Brevo gratis: 300 correos/día. Para un CRM personal, eso es prácticamente infinito.
+**¿De verdad es gratis?** Sí. Workers gratis: 100.000 visitas/día. Base de datos D1 gratis: 5 millones de lecturas/día. Brevo gratis: 300 correos/día. Para un CRM personal, eso es prácticamente infinito. Lo único que puede costar es WhatsApp, y solo si lo conectas: Meta regala 1.000 respuestas al mes por número y después cobra cada una.
+
+**No me aparece la pestaña Chats.** Tienes una versión anterior. Abre `https://TU-CRM.workers.dev/health`: si dice `1.3.0` o menos, [actualízalo](INSTALA-CON-CLAUDE.md#ya-lo-tenías-instalado-actualízalo-a-la-última-versión). Desde la `1.4.0` la pestaña sale siempre, y adentro están los pasos para conectar tu WhatsApp.
 
 **Ya tenía leads guardados sin el +57, ¿qué pasa con ellos?** Desde la v1.3, cada vez que abres la pestaña **Hoy** el CRM revisa la base: los celulares de tu país se corrigen solos (queda en la historia de cada lead) y los que pueden ser de otro país te aparecen con un botón por país para que elijas.
 
@@ -205,7 +248,15 @@ npx wrangler d1 execute imperio-crm-db --remote --command "DELETE FROM config WH
 
 **¿Cómo lo actualizo cuando salga versión nueva?** Pídele a Claude: *"actualiza mi Imperio CRM con la última versión del repo"* (el prompt completo está al final de [`INSTALA-CON-CLAUDE.md`](INSTALA-CON-CLAUDE.md)). O a mano: `git pull` + `npx wrangler deploy`. Tus leads no se tocan: viven en tu base de datos, no en el código.
 
-**¿Puedo conectarle WhatsApp o Instagram?** La base ya está lista (tablas de conversaciones y eventos). Los conectores vienen como apps del arsenal de Imperio.
+**¿Puedo conectarle WhatsApp?** Sí, desde la v1.4: [así se conecta](#-conecta-tu-whatsapp-opcional). Cada quien conecta su propio número con su propia cuenta de YCloud.
+
+**¿Y Instagram?** Todavía no viene. Ese conector es una app del arsenal de Imperio.
+
+**¿El CRM responde solo los chats?** No. Tú lees y tú respondes.
+
+**¿Los chats gastan el cupo gratis de Cloudflare?** Muy poco. Lo medimos con 5.000 leads y 60.000 mensajes guardados: cada mensaje nuevo lee unas 24 filas, y el plan gratis da 5 millones al día. Además, cada quien gasta el cupo de su propia cuenta.
+
+**Con ese número también hablo con mi familia, ¿se guardan todos?** Tú decides. Al conectar, quítale la marca a «Guardar como lead a quien me escriba por primera vez» y solo se guardan los chats de quienes ya están en tu CRM. Y si alguien se cuela, abre su chat → **⋯** → **Es personal**: sale del CRM y sus mensajes ya no entran. En tu WhatsApp todo sigue igual.
 
 **¿Es mío de verdad?** Sí: licencia MIT. Úsalo, modifícalo, úsalo con tus clientes.
 
