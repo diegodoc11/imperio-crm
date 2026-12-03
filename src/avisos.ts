@@ -13,6 +13,9 @@
 //  Y si configuras BREVO_LISTA_ID, cada lead con correo entra a esa
 //  lista (para tu secuencia de correos automática).
 //
+//  Si encendiste tu asistente de WhatsApp, también te escribe cuando el
+//  asistente te necesita en un chat.
+//
 //  Nada de esto rompe la captura: si Brevo falla, el lead ya quedó
 //  guardado, y en su ficha de la Torre queda anotado por qué no salió.
 // ============================================================
@@ -87,6 +90,29 @@ export async function enviarAviso(
   return r;
 }
 
+// ---------- Tu asistente de WhatsApp te necesita ----------
+// lead = null: es un problema general (se acabó el saldo de la IA, una plantilla falló).
+export async function avisoAsistente(
+  env: Env, o: { nombre: string; origen: string; lead: LeadAviso | null; motivo: string; resumen: string | null }
+): Promise<void> {
+  if (!avisosConfigurados(env) || (env.AVISOS ?? "").trim().toLowerCase() === "no") return;
+  const asistente = o.nombre || "Tu asistente";
+  const quien = o.lead ? o.lead.name || o.lead.phone || "un lead" : "";
+  const torre = (o.origen || "") + "/torre" + (o.lead ? "#chat=" + o.lead.id : "#asistente");
+  const boton = o.origen ? `<a href="${esc(torre)}" style="display:inline-block;background:${colorCorreo(env)};color:#fff;text-decoration:none;font-weight:700;padding:12px 22px;border-radius:8px;font-size:15px;">${o.lead ? "Abrir el chat" : "Abrir tu CRM"}</a>` : "";
+  const cuerpo =
+    (o.lead ? `<div style="font-size:22px;font-weight:700;margin:0 0 10px;">${esc(quien)}</div>` : "") +
+    `<div style="font-size:15px;line-height:1.5;margin:0 0 14px;">${esc(o.motivo)}</div>` +
+    (o.resumen ? `<div style="font-size:14px;line-height:1.5;color:#555;margin:0 0 16px;"><b>Cómo va:</b> ${esc(o.resumen)}</div>` : "") + boton;
+  const r = await brevo(env, "/smtp/email", {
+    sender: { name: "Imperio CRM", email: env.AVISO_REMITENTE || env.AVISO_EMAIL },
+    to: [{ email: env.AVISO_EMAIL }],
+    subject: o.lead ? `${asistente} te necesita: ${quien}` : `${asistente}: hay algo que arreglar`,
+    htmlContent: marco(env, o.lead ? "💬 " + asistente.toUpperCase() + " TE NECESITA" : "⚠️ TU ASISTENTE", cuerpo, torre, "Responde desde el CRM o desde tu celular, no desde este correo."),
+  });
+  if (o.lead) await registrarEvento(env, o.lead.id, "aviso_correo", { tipo: "asistente", ok: r.ok, ...(r.ok ? {} : { error: r.error }) });
+}
+
 // ---------- Meter al lead en tu lista de Brevo (secuencia de correos) ----------
 // Idempotente: si ya existe lo actualiza, y Brevo solo dispara la automatización
 // de "entró a la lista" la primera vez — no hay correos dobles.
@@ -146,7 +172,7 @@ function tablaRespuestas(respuestas: Record<string, string> | null, color: strin
 // El color de marca oscurecido: sobre fondo blanco se tiene que poder leer.
 const colorCorreo = (env: Env) => haciaNegro(colorValido(env.BRAND_COLOR), 0.35);
 
-function marco(env: Env, titulo: string, cuerpo: string, torreUrl: string): string {
+function marco(env: Env, titulo: string, cuerpo: string, torreUrl: string, pie = "Si respondes este correo, le llega al lead."): string {
   const color = colorCorreo(env);
   const negocio = (env.BUSINESS_NAME || "Mi Negocio").toUpperCase();
   return `<!doctype html><html><body style="margin:0;background:#f4f4f5;font-family:Arial,Helvetica,sans-serif;color:#111;">
@@ -156,6 +182,6 @@ function marco(env: Env, titulo: string, cuerpo: string, torreUrl: string): stri
       <div style="font-size:14px;color:${color};font-weight:700;margin-bottom:8px;">${esc(titulo)}</div>
       ${cuerpo}
     </div>
-    <div style="font-size:12px;color:#888;margin-top:14px;line-height:1.5;">Ficha completa en tu <a href="${esc(torreUrl)}" style="color:${color};">Torre de Control</a>. Si respondes este correo, le llega al lead.</div>
+    <div style="font-size:12px;color:#888;margin-top:14px;line-height:1.5;">Ficha completa en tu <a href="${esc(torreUrl)}" style="color:${color};">Torre de Control</a>. ${esc(pie)}</div>
   </div></body></html>`;
 }

@@ -18,6 +18,9 @@
   - Guarda de dónde vino cada lead (utm_source, utm_campaign,
     utm_content) con atribución de PRIMER toque: sabrás qué anuncio
     trajo a cada persona, igual que un CRM de pago.
+  - La línea debajo del botón avisa que le vas a escribir por
+    WhatsApp. No la quites: WhatsApp pide ese permiso para que tú o
+    tu asistente le escriban primero.
 ============================================================ -->
 <html lang="es">
 <head>
@@ -37,6 +40,7 @@
   .tel select{width:112px;flex:none;padding:13px 8px;}
   button{width:100%;padding:14px;border:0;border-radius:999px;background:linear-gradient(180deg,#f6edd6,#cdb68c 60%,#b89b64);color:#0b0b0c;font-weight:700;font-size:15px;cursor:pointer;font-family:inherit;}
   .err{color:#e6a99a;font-size:13px;min-height:17px;margin:2px 0 8px;}
+  p.permiso{font-size:12px;text-align:center;margin:12px 0 0;}
   .oculto{display:none;}
   .listo{text-align:center;padding:30px 0 20px;}
   .listo .check{font-size:44px;margin-bottom:10px;}
@@ -57,6 +61,7 @@
         <textarea id="fAyuda" placeholder="¿En qué te podemos ayudar? (opcional)"></textarea>
         <div id="fErr" class="err"></div>
         <button type="submit">Quiero acceso →</button>
+        <p class="permiso">Al enviar, aceptas que te escribamos por WhatsApp. Puedes pedir que paremos cuando quieras.</p>
       </form>
     </div>
     <div id="paso2" class="listo oculto">

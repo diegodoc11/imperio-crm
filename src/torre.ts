@@ -21,6 +21,8 @@
 //  - POST /torre/api/venta/:id/borrar y /torre/api/pago/:id/borrar : corregir errores
 //  ---- v1.4 ----
 //  - Chats de WhatsApp: las rutas están en whatsapp.ts y la pestaña en chats-ui.ts
+//  ---- v1.5 ----
+//  - Tu asistente: las rutas están en asistente-rutas.ts y la pestaña en asistente-ui.ts
 //
 //  Auth: cabecera x-torre-key. La clave se crea en la PRIMERA visita a /torre
 //  (se guarda con hash en la tabla config; nunca en texto plano) o, si
@@ -36,6 +38,9 @@ import {
 import { enviarAviso, avisosConfigurados } from "./avisos";
 import { rutasWhatsApp } from "./whatsapp";
 import { CHATS_CSS, CHATS_CSS_MOVIL, CHATS_HTML, CHATS_JS } from "./chats-ui";
+import { rutasAsistente } from "./asistente-rutas";
+import { pendientesAsistente } from "./asistente";
+import { ASIS_CSS, ASIS_CSS_MOVIL, ASIS_HTML, ASIS_JS } from "./asistente-ui";
 
 // ---------- Plan de seguimiento después de la llamada: 6 toques en 14 días ----------
 // Cada toque tiene un propósito. Lo usan la ficha, el tablero y la pestaña «Hoy».
@@ -104,7 +109,7 @@ export async function torreAuthorized(request: Request, env: Env): Promise<boole
 }
 
 // ---------- Router de la Torre ----------
-export async function handleTorre(request: Request, env: Env, pathname: string): Promise<Response> {
+export async function handleTorre(request: Request, env: Env, ctx: ExecutionContext, pathname: string): Promise<Response> {
   if (pathname === "/torre" || pathname === "/torre/") {
     return new Response(torreHtml(env), {
       headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
@@ -123,6 +128,9 @@ export async function handleTorre(request: Request, env: Env, pathname: string):
   // Chats de WhatsApp (v1.4)
   const wa = await rutasWhatsApp(request, env, url);
   if (wa) return wa;
+  // Tu asistente (v1.5)
+  const as = await rutasAsistente(request, env, ctx, url);
+  if (as) return as;
 
   if (pathname === "/torre/api/stats" && request.method === "GET") return torreStats(env);
   if (pathname === "/torre/api/leads" && request.method === "GET") return torreLeads(env, url);
@@ -455,7 +463,7 @@ function columnaDe(status: string): string {
 }
 interface FilaTablero {
   id: number; channel: string; name: string | null; status: string; source: string | null;
-  created_at: string; last_seen: string; ult_msg: string | null; ult_rol: string | null;
+  created_at: string; last_seen: string; ult_msg: string | null; ult_rol: string | null; ult_via: string | null;
   resultado: string | null; resultado_at: string | null; cita: string | null; vendido: number; cobrado: number;
 }
 async function torreTablero(env: Env): Promise<Response> {
@@ -464,6 +472,7 @@ async function torreTablero(env: Env): Promise<Response> {
     `SELECT l.id, l.channel, l.name, l.status, l.source, l.created_at, l.last_seen,
             (SELECT content FROM messages m WHERE m.lead_id = l.id ORDER BY m.id DESC LIMIT 1) AS ult_msg,
             (SELECT role FROM messages m WHERE m.lead_id = l.id ORDER BY m.id DESC LIMIT 1) AS ult_rol,
+            (SELECT via FROM wa_mensajes w WHERE w.message_id = (SELECT MAX(m.id) FROM messages m WHERE m.lead_id = l.id)) AS ult_via,
             (SELECT payload FROM events e WHERE e.lead_id = l.id AND e.type = 'resultado_llamada' ORDER BY e.id DESC LIMIT 1) AS resultado,
             (SELECT created_at FROM events e WHERE e.lead_id = l.id AND e.type = 'resultado_llamada' ORDER BY e.id DESC LIMIT 1) AS resultado_at,
             (SELECT payload FROM events e WHERE e.lead_id = l.id AND e.type = 'cita' ORDER BY e.id DESC LIMIT 1) AS cita,
@@ -482,7 +491,7 @@ async function torreTablero(env: Env): Promise<Response> {
     const seg = f.status === "seguimiento" && res?.resultado === "seguimiento" && res.nota && f.resultado_at ? pasoDelPlan(f.resultado_at, tz) : null;
     columnas[columnaDe(f.status)].push({
       id: f.id, channel: f.channel, name: f.name, status: f.status, source: f.source, last_seen: f.last_seen,
-      ult_msg: String(f.ult_msg || "").replace(/\s+/g, " ").slice(0, 120), ult_rol: f.ult_rol,
+      ult_msg: String(f.ult_msg || "").replace(/\s+/g, " ").slice(0, 120), ult_rol: f.ult_rol, ult_via: f.ult_via,
       cita: citaLegible(cita, tz), cita_pasada: !!(cita?.inicio && Date.parse(cita.inicio) < ahora),
       nota, seg, vendido: f.vendido, cobrado: f.cobrado,
     });
@@ -497,10 +506,11 @@ type Accion =
   | { tipo: "ficha"; texto: string; lead: number }
   | { tipo: "whatsapp"; texto: string; url: string }
   | { tipo: "telefono"; texto: string; lead: number; telefono?: string }
-  | { tipo: "chat"; texto: string; lead: number };
+  | { tipo: "chat"; texto: string; lead: number }
+  | { tipo: "tab"; texto: string; tab: string };
 interface Pendiente {
   tipo: string; nivel: "alto" | "medio" | "bajo"; titulo: string; detalle?: string;
-  lead: { id: number; name: string | null; status: string }; acciones: Accion[];
+  lead: { id: number; name: string | null; status: string }; acciones: Accion[]; // lead.id = 0: no es de una persona
 }
 interface LeadHoy { id: number; name: string | null; phone: string | null; status: string; created_at: string; last_seen: string }
 
@@ -555,10 +565,13 @@ async function torreHoy(env: Env): Promise<Response> {
     // Te escribieron por WhatsApp hace más de 30 minutos y nadie ha respondido (última semana).
     db.prepare(
       `SELECT c.lead_id, c.entrante_at, c.ult_rol, c.ult_texto, l.name, l.phone, l.status FROM chats c JOIN leads l ON l.id = c.lead_id
+       LEFT JOIN as_chats a ON a.lead_id = c.lead_id
        WHERE c.sin_responder = 1 AND c.entrante_at BETWEEN datetime('now','-7 days') AND datetime('now','-30 minutes')
-         AND l.status <> 'baja' ORDER BY c.entrante_at LIMIT 40`
+         AND l.status <> 'baja' AND a.avisar IS NULL
+         AND (a.pendiente IS NULL OR a.intentos >= 3 OR a.pendiente < datetime('now','-15 minutes')) ORDER BY c.entrante_at LIMIT 40`
     ),
   ]);
+  const asis = await pendientesAsistente(env);
   const leads = (rs[0].results ?? []) as LeadHoy[];
   const citas = new Map(((rs[1].results ?? []) as { lead_id: number; payload: string }[]).map((r) => [r.lead_id, leerJson<Cita>(r.payload)]));
   const resultados = new Map(((rs[2].results ?? []) as { lead_id: number; payload: string; created_at: string }[])
@@ -591,7 +604,27 @@ async function torreHoy(env: Env): Promise<Response> {
   }
   agenda.sort((a, b) => String(a.inicio).localeCompare(String(b.inicio)));
 
-  // 3) Chats sin responder: WhatsApp solo deja responder desde el CRM hasta 24 horas después de su último mensaje.
+  // 3) Tu asistente: lo que necesita de ti (v1.5). Los chats que ya te avisó no se repiten más abajo.
+  if (asis) {
+    const general = { id: 0, name: null, status: "" };
+    const ir = (texto: string): Accion => ({ tipo: "tab", texto, tab: "asistente" });
+    if (asis.error) pendientes.push({ tipo: "asistente_error", nivel: "alto", lead: general, titulo: asis.nombre + " tiene un problema", detalle: asis.error, acciones: [ir("Abrir Asistente")] });
+    for (const c of asis.chats) {
+      pendientes.push({
+        tipo: "asistente_avisa", nivel: "alto", lead: { id: c.id, name: c.name, status: c.status },
+        titulo: (c.name || "(sin nombre)") + ": " + asis.nombre + " te necesita", detalle: c.motivo,
+        acciones: [{ tipo: "chat", texto: "Ver chat", lead: c.id }, ficha(c.id)],
+      });
+    }
+    if (asis.preguntas) {
+      pendientes.push({
+        tipo: "asistente_preguntas", nivel: "medio", lead: general, titulo: asis.nombre + " no supo " + plural(asis.preguntas, "respuesta", "respuestas"),
+        detalle: "Escríbelas una vez y quedan en su memoria para siempre.", acciones: [ir("Enseñarle")],
+      });
+    }
+  }
+
+  // 4) Chats sin responder: WhatsApp solo deja responder desde el CRM hasta 24 horas después de su último mensaje.
   for (const c of (rs[7].results ?? []) as { lead_id: number; entrante_at: string; ult_rol: string; ult_texto: string | null; name: string | null; phone: string | null; status: string }[]) {
     const horas = (ahora.getTime() - deSqlite(c.entrante_at).getTime()) / 3600000;
     const espera = horas < 1 ? plural(Math.round(horas * 60), "minuto", "minutos") : horas < 48 ? plural(Math.floor(horas), "hora", "horas") : plural(Math.floor(horas / 24), "día", "días");
@@ -605,7 +638,7 @@ async function torreHoy(env: Env): Promise<Response> {
     });
   }
 
-  // 4) Lo que se está cayendo.
+  // 5) Lo que se está cayendo.
   for (const l of leads) {
     const c = citas.get(l.id);
     const r = resultados.get(l.id);
@@ -995,7 +1028,7 @@ function torreHtml(env: Env): string {
   #tt .b{font-family:'JetBrains Mono',monospace;font-weight:600;}
   #tt .m{color:var(--muted);}
   .bar-hit:hover .bar{opacity:0.72;}
-  /* ---------- menú lateral + pestañas (Hoy · Chats · Resumen · Tablero) ---------- */
+  /* ---------- menú lateral + pestañas (Hoy · Chats · Asistente · Resumen · Tablero) ---------- */
   .app{display:grid;grid-template-columns:222px minmax(0,1fr);min-height:100vh;}
   .side{background:var(--card2);border-right:1px solid var(--line);padding:18px 14px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh;align-self:start;z-index:30;}
   .side .brand{margin:0 0 16px;padding:4px 6px;}
@@ -1102,7 +1135,7 @@ function torreHtml(env: Env): string {
   .sheet .opts{display:flex;flex-direction:column;gap:6px;}
   .sheet .opts .btn{justify-content:flex-start;}
   .btn.confirmar{color:#f87171;border-color:rgba(248,113,113,0.6);}
-${CHATS_CSS}
+${CHATS_CSS}${ASIS_CSS}
   @media (max-width:900px){ .tiles{grid-template-columns:repeat(2,1fr);} .grid,.grid2{grid-template-columns:1fr;} .htiles{grid-template-columns:repeat(3,1fr);} }
   /* Celular: el menú baja al pie de la pantalla y el tablero se desliza columna por columna. */
   @media (max-width:760px){
@@ -1124,7 +1157,7 @@ ${CHATS_CSS}
     .htiles .tile{padding:12px 12px 10px;}
     table th:nth-child(2),table td:nth-child(2),table th:nth-child(4),table td:nth-child(4){display:none;}
     .filters select,.filters input{font-size:16px;}
-${CHATS_CSS_MOVIL}
+${CHATS_CSS_MOVIL}${ASIS_CSS_MOVIL}
   }
 </style>
 </head>
@@ -1182,6 +1215,7 @@ ${CHATS_CSS_MOVIL}
     <nav class="nav" id="nav">
       <button type="button" data-tab="hoy"><span class="ic">☀️</span><span>Hoy</span><span class="badge" id="badgeHoy" hidden>0</span></button>
       <button type="button" data-tab="chats"><span class="ic">💬</span><span>Chats</span><span class="badge" id="badgeChats" hidden>0</span></button>
+      <button type="button" data-tab="asistente"><span class="ic">🤖</span><span>Asistente</span></button>
       <button type="button" data-tab="resumen"><span class="ic">📊</span><span>Resumen</span></button>
       <button type="button" data-tab="tablero"><span class="ic">🗂️</span><span>Tablero</span></button>
     </nav>
@@ -1202,7 +1236,7 @@ ${CHATS_CSS_MOVIL}
     <div class="hoy" id="hoyRoot"><div class="empty">Cargando…</div></div>
   </section>
 
-${CHATS_HTML}
+${CHATS_HTML}${ASIS_HTML}
   <!-- TABLERO (v1.3): el embudo en columnas -->
   <section class="tab" id="tab-tablero" hidden>
     <div class="head">
@@ -1458,8 +1492,8 @@ ${CHATS_HTML}
   $('btnLogout').addEventListener('click', function(){ setKey(''); showLogin(''); });
   $('btnRefresh').addEventListener('click', function(){ recargarTodo(); });
 
-  /* ---------- pestañas: Hoy · Chats · Resumen · Tablero. El link guarda la pestaña (/torre#tablero). ---------- */
-  var TABS = ['hoy', 'chats', 'resumen', 'tablero'];
+  /* ---------- pestañas: Hoy · Chats · Asistente · Resumen · Tablero. El link guarda la pestaña (/torre#tablero). ---------- */
+  var TABS = ['hoy', 'chats', 'asistente', 'resumen', 'tablero'];
   var tabActual = 'hoy';
   function irA(tab){
     if(TABS.indexOf(tab) < 0) tab = 'hoy';
@@ -1471,6 +1505,7 @@ ${CHATS_HTML}
     try { history.replaceState(null, '', '#' + tab); } catch(e){}
     if(tab === 'hoy') cargarHoy();
     if(tab === 'chats') cargarChats();
+    if(tab === 'asistente') cargarAsistente();
     if(tab === 'tablero') cargarTablero();
     if(tab === 'resumen'){ cargarStats(); cargarLeads(); }
     window.scrollTo(0, 0);
@@ -1480,6 +1515,7 @@ ${CHATS_HTML}
   function recargarTodo(){
     if(tabActual === 'hoy') cargarHoy();
     if(tabActual === 'chats'){ cargarChats(); if(chatId) abrirChat(chatId); }
+    if(tabActual === 'asistente') cargarAsistente();
     if(tabActual === 'tablero') cargarTablero();
     cargarStats(); cargarLeads();
   }
@@ -1512,6 +1548,9 @@ ${CHATS_HTML}
   var HOY = null;
   var NIVEL_TXT = { alto: 'Hoy', medio: 'Esta semana', bajo: 'Cuando puedas' };
   var TIPO_TXT = {
+    asistente_error: 'Tu asistente tiene un problema',
+    asistente_avisa: 'Tu asistente te necesita',
+    asistente_preguntas: 'Lo que tu asistente no supo',
     chat_sin_responder: 'Chats sin responder',
     seguimiento_hoy: 'Mensajes de seguimiento que tocan hoy',
     cita_sin_resultado: 'Citas que ya pasaron sin resultado',
@@ -1524,7 +1563,7 @@ ${CHATS_HTML}
     seguimiento_terminado: 'Terminaron el plan de seguimiento'
   };
   function hoyBtn(a, i, j){
-    var cls = a.tipo === 'whatsapp' ? 'btn mini wa' : ((a.tipo === 'telefono' && a.telefono) || a.tipo === 'chat' ? 'btn mini' : 'btn ghost mini');
+    var cls = a.tipo === 'whatsapp' ? 'btn mini wa' : ((a.tipo === 'telefono' && a.telefono) || a.tipo === 'chat' || a.tipo === 'tab' ? 'btn mini' : 'btn ghost mini');
     return '<button type="button" class="' + cls + '" data-hi="' + i + '" data-ha="' + j + '">' + esc(a.texto) + '</button>';
   }
   function hoyItem(it, i){
@@ -1581,6 +1620,7 @@ ${CHATS_HTML}
     var a = it && (it.acciones || [])[j]; if(!a) return;
     if(a.tipo === 'ficha'){ abrirFicha(a.lead); return; }
     if(a.tipo === 'chat'){ irAlChat(a.lead); return; }
+    if(a.tipo === 'tab'){ irA(a.tab); return; }
     if(a.tipo === 'whatsapp'){ window.open(a.url, '_blank', 'noopener'); return; }
     if(a.tipo === 'telefono'){
       var tel = a.telefono || '';
@@ -1622,7 +1662,7 @@ ${CHATS_HTML}
     if(st === 'no_asistio') return '🚫 No entró a la llamada' + (L.nota ? ' · «' + L.nota + '»' : '');
     if(st === 'no_calificado') return '❌ No calificó' + (L.nota ? ' · «' + L.nota + '»' : '');
     if(st === 'baja') return '🔕 Pidió que no le escriban más.';
-    if(L.ult_msg) return (L.ult_rol === 'user' ? '💬 Dijo: ' : '↪ Le escribiste: ') + '«' + L.ult_msg.slice(0, 80) + (L.ult_msg.length > 80 ? '…' : '') + '»';
+    if(L.ult_msg) return (L.ult_rol === 'user' ? '💬 Dijo: ' : L.ult_via === 'asistente' ? '🤖 Tu asistente le escribió: ' : '↪ Le escribiste: ') + '«' + L.ult_msg.slice(0, 80) + (L.ult_msg.length > 80 ? '…' : '') + '»';
     if(L.source){ var so = String(L.source); return 'Llegó por ' + (so.length > 64 ? so.slice(0, 64) + '…' : so); }
     return L.channel === 'manual' ? 'Lo agregaste a mano.' : 'Dejó sus datos en tu página.';
   }
@@ -1931,7 +1971,7 @@ ${CHATS_HTML}
   function eventoLegible(ev){
     var p = {}; try { p = JSON.parse(ev.payload || '{}') || {}; } catch(e){}
     var t = String(ev.type || '');
-    if(t.indexOf('estado: ') === 0) return { txt: 'Pasó a «' + (NOMBRES[t.slice(8)] || t.slice(8)) + '»' + (p.de ? ' (estaba en «' + (NOMBRES[p.de] || p.de) + '»)' : '') };
+    if(t.indexOf('estado: ') === 0) return { txt: 'Pasó a «' + (NOMBRES[t.slice(8)] || t.slice(8)) + '»' + (p.de ? ' (estaba en «' + (NOMBRES[p.de] || p.de) + '»)' : '') + (p.por === 'asistente' ? ' · lo movió tu asistente' : '') };
     if(t === 'venta') return { txt: 'Venta registrada: ' + dinero(p.total) + (p.cuotas > 1 ? ' en ' + p.cuotas + ' cuotas' : ' de contado'), x: 'Te quedan ' + dinero(p.neto) + (p.primer_pago ? ' · pagó ' + dinero(p.primer_pago) + ' ese día' : '') };
     if(t === 'pago') return { txt: 'Pago recibido: ' + dinero(p.monto) };
     if(t === 'pago_borrado') return { txt: 'Borraste un pago de ' + dinero(p.monto) };
@@ -1941,9 +1981,12 @@ ${CHATS_HTML}
     if(t === 'cita') return { txt: 'Agendó una cita', x: p.inicio ? new Date(p.inicio).toLocaleString('es',{ timeZone:TZ, weekday:'long', day:'numeric', month:'long', hour:'numeric', minute:'2-digit', hour12:true }) + ' (tu hora)' : (p.texto || '') };
     if(t === 'resultado_llamada') return { txt: 'Resultado de la llamada: ' + (NOMBRES[p.resultado] || p.resultado || ''), x: p.nota ? String(p.nota).slice(0, 160) + (String(p.nota).length > 160 ? '…' : '') : '' };
     if(t === 'anuncio_whatsapp') return { txt: 'Te escribió desde un anuncio', x: p.titulo || '' };
+    if(t === 'palabra_whatsapp') return { txt: 'Te escribió con una de tus palabras', x: p.palabra ? '«' + p.palabra + '»' : '' };
+    if(t === 'asistente_aviso') return { txt: 'Tu asistente te avisó', x: p.motivo || '' };
+    if(t === 'asistente_baja') return { txt: 'Pidió que no le escriban más' };
     if(t === 'nota_agregada') return { txt: 'Agregaste algo a la nota', x: p.texto ? String(p.texto).slice(0, 120) : '' };
     if(t === 'aviso_correo') return p.ok
-      ? { txt: 'Te avisé por correo (' + (p.tipo === 'agendo' ? 'agendó' : 'nuevo lead') + ')' }
+      ? { txt: 'Te avisé por correo (' + (p.tipo === 'agendo' ? 'agendó' : p.tipo === 'asistente' ? 'tu asistente te necesita' : 'nuevo lead') + ')' }
       : { txt: 'El aviso por correo NO salió', x: p.error || '', mal: true };
     return { txt: t };
   }
@@ -2257,8 +2300,14 @@ ${CHATS_HTML}
     }).catch(function(){});
   }
 
-${CHATS_JS}
+${CHATS_JS}${ASIS_JS}
   /* ---------- arranque ---------- */
+  /* Abre lo que diga el link: un chat (/torre#chat=12), una pestaña (/torre#tablero) o «Hoy». */
+  function irAlLink(){
+    var h = (location.hash || '').replace('#', ''), c = h.indexOf('chat=') === 0 ? Number(h.slice(5)) : 0;
+    if(c > 0) irAlChat(c); else irA(h || 'hoy');
+  }
+  window.addEventListener('hashchange', function(){ if(!$('app').hidden) irAlLink(); });
   function entrar(){
     api('/torre/api/stats').then(function(d){
       if(d && d.ok){
@@ -2266,8 +2315,7 @@ ${CHATS_JS}
         pintarStats(d);
         page = 1; cargarLeads();
         pulso(true);
-        /* Abre en la pestaña del link (/torre#tablero) o en «Hoy». */
-        irA((location.hash || '').replace('#', '') || 'hoy');
+        irAlLink();
       }
     }).catch(function(){});
   }

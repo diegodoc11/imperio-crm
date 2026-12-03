@@ -29,6 +29,7 @@ import {
   json, texto, upsertLead, registrarEvento, aplicarTelefono, variantesTelefono, telefonoCanonico, normalizarTelefono, paisTelefono,
   FIN_TELEFONO, type Env,
 } from "./crm";
+import { apartarAsistente, entraPorAsistente, estadoEnChat, humanoRespondio, leerAsistente, MARCA_AS } from "./asistente-datos";
 
 export const RUTA_WEBHOOK = "/webhook/ycloud";
 // Lo que le pedimos a YCloud que nos avise: lo que te escriben, en qué va lo que enviaste y lo que
@@ -36,16 +37,16 @@ export const RUTA_WEBHOOK = "/webhook/ycloud";
 const EVENTOS = [
   "whatsapp.inbound_message.received", "whatsapp.message.updated", "whatsapp.smb.message.echoes", "whatsapp.smb.message.created",
 ];
-const VENTANA_MS = 24 * 3600 * 1000; // WhatsApp deja responder texto libre hasta 24 h después de su último mensaje
-const MAX_TEXTO = 4096;
+export const VENTANA_MS = 24 * 3600 * 1000; // WhatsApp deja responder texto libre hasta 24 h después de su último mensaje
+export const MAX_TEXTO = 4096;
 const PAGINA = 60;
 
 // ---------- Configuración (tabla config) ----------
-interface ConfigWa {
+export interface ConfigWa {
   numero: string; waba: string; nombre: string; endpoint: string; secreto: string; desde: string;
   leadsNuevos: boolean; conectado: boolean;
 }
-async function leerConfig(env: Env): Promise<ConfigWa> {
+export async function leerConfig(env: Env): Promise<ConfigWa> {
   const rs = await env.DB.prepare(
     "SELECT key, value FROM config WHERE key IN ('wa_numero','wa_waba','wa_nombre','wa_endpoint_id','wa_secreto','wa_desde','wa_leads_nuevos')"
   ).all<{ key: string; value: string }>();
@@ -60,14 +61,14 @@ async function guardarConfig(env: Env, valores: Record<string, string>): Promise
   await env.DB.batch(Object.entries(valores).map(([k, val]) =>
     env.DB.prepare("INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(k, val)));
 }
-const llaveYC = (env: Env) => (env.YCLOUD_API_KEY || "").trim();
+export const llaveYC = (env: Env) => (env.YCLOUD_API_KEY || "").trim();
 const baseYC = (env: Env) => (env.YCLOUD_API || "https://api.ycloud.com/v2").replace(/\/+$/, "");
 
 // ---------- Hablar con YCloud ----------
 /* eslint-disable @typescript-eslint/no-explicit-any */
-interface RespuestaYC { ok: boolean; status: number; datos: any; codigo: string; mensaje: string }
+export interface RespuestaYC { ok: boolean; status: number; datos: any; codigo: string; mensaje: string }
 
-async function yc(env: Env, metodo: string, ruta: string, cuerpo?: unknown, ms = 15000): Promise<RespuestaYC> {
+export async function yc(env: Env, metodo: string, ruta: string, cuerpo?: unknown, ms = 15000): Promise<RespuestaYC> {
   try {
     const r = await fetch(baseYC(env) + ruta, {
       method: metodo,
@@ -95,6 +96,8 @@ function motivo(codigo: string, meta: any, mensaje: unknown, status = 0): string
   if (todo.includes("131056")) return "Le mandaste muchos mensajes seguidos. Espera unos segundos y vuelve a intentar.";
   if (todo.includes("131051")) return "WhatsApp no acepta ese tipo de mensaje.";
   if (codigo === "BALANCE_INSUFFICIENT" || todo.includes("131042")) return "Tu cuenta de YCloud no tiene saldo para este mensaje. Recárgala en YCloud o respóndele desde tu celular, que no tiene costo.";
+  if (todo.includes("131049") || todo.includes("131050")) return "WhatsApp no entregó este mensaje: la persona ya recibió muchos mensajes de empresas o pidió no recibir publicidad.";
+  if (/\b1320(01|05|07|12|15|16)\b/.test(todo) || codigo === "WHATSAPP_TEMPLATE_UNAVAILABLE") return "Esa plantilla no está aprobada o cambió en WhatsApp. Revísala en la pestaña Asistente.";
   if (codigo === "RECIPIENT_UNSUBSCRIBED" || codigo === "RECIPIENT_IN_BLOCK_LIST") return "Esa persona está en tu lista de bloqueados o de bajas en YCloud.";
   if (codigo === "WHATSAPP_PHONE_NUMBER_UNAVAILABLE" || codigo === "WHATSAPP_WABA_UNAVAILABLE") return "Tu WhatsApp aparece desconectado o restringido en YCloud. Revísalo allá.";
   if (status === 401 || codigo === "UNAUTHORIZED") return "YCloud no reconoce tu llave. Revisa que el secreto YCLOUD_API_KEY esté bien copiado en Cloudflare.";
@@ -125,7 +128,8 @@ function fechaSql(v: unknown): string {
 const deSql = (s: string) => Date.parse(s.replace(" ", "T") + "Z");
 
 // ---------- Qué dice un mensaje ----------
-interface Media { link: string; mime: string; nombre: string; pie: string; clase: string }
+export interface Media { link: string; mime: string; nombre: string; pie: string; clase: string; sorda?: number } // sorda: nota de voz que no se pudo oír
+export const AUDIO_SIN_OIR = "🎤 Audio";
 interface Contenido {
   tipo: string;
   texto: string;
@@ -149,7 +153,7 @@ function contenidoDe(m: any, quien: "cliente" | "tu"): Contenido | null {
       const link = texto(o.link, 2000) ?? "";
       const clase = tipo === "voice" ? "audio" : tipo === "gif" ? "video" : tipo;
       const base: Record<string, string> = {
-        image: "📷 " + (pie || "Foto"), video: "🎥 " + (pie || "Video"), audio: "🎤 Audio", sticker: "🙂 Sticker",
+        image: "📷 " + (pie || "Foto"), video: "🎥 " + (pie || "Video"), audio: AUDIO_SIN_OIR, sticker: "🙂 Sticker",
         document: "📄 " + (nombre || "Documento") + (pie ? ": " + pie : ""),
       };
       const media = /^https?:\/\//i.test(link) ? { link, mime: texto(o.mime_type ?? o.mimeType, 100) ?? "", nombre, pie, clase } : null;
@@ -222,7 +226,7 @@ async function buscarLead(env: Env, tel: string | null, bsuid: string | null): P
 
 // Antes de crear una ficha nueva: ¿alguien dejó este mismo número sin indicativo ("300 123 4567") y el
 // CRM no supo de qué país era? Si calza con UNO solo, es esa persona, y de paso queda corregido.
-async function rescatarPorNumero(env: Env, tel: string): Promise<number | null> {
+async function rescatarPorNumero(env: Env, tel: string, motivo = "te escribió por WhatsApp desde ese número"): Promise<number | null> {
   const d = tel.slice(1);
   const rs = await env.DB.prepare(`SELECT id, phone FROM leads WHERE ${FIN_TELEFONO} = ? LIMIT 50`)
     .bind(d.slice(-7)).all<{ id: number; phone: string }>();
@@ -231,12 +235,13 @@ async function rescatarPorNumero(env: Env, tel: string): Promise<number | null> 
     return !/^\+\d{11,15}$/.test(l.phone) && x.length >= 7 && d.endsWith(x);
   });
   if (iguales.length !== 1) return null;
-  await aplicarTelefono(env, iguales[0].id, telefonoCanonico(tel), "automatico", "te escribió por WhatsApp desde ese número");
+  await aplicarTelefono(env, iguales[0].id, telefonoCanonico(tel), "automatico", motivo);
   return iguales[0].id;
 }
 
 // ---------- Guardar un mensaje (nunca dos veces el mismo) ----------
-type Via = "cliente" | "crm" | "celular" | "api"; // celular: desde tu app · api: otra herramienta conectada a tu YCloud
+// celular: desde tu app · api: otra herramienta conectada a tu YCloud · asistente: lo escribió tu asistente (asistente.ts)
+type Via = "cliente" | "crm" | "celular" | "api" | "asistente";
 interface Nuevo {
   leadId: number; rol: "user" | "assistant"; via: Via; tipo: string; texto: string; media: Media | null; cuenta: boolean;
   wamid: string | null; ycloudId: string | null; externo: string | null; estado: string | null; creado: string;
@@ -298,7 +303,10 @@ async function guardarMensaje(env: Env, n: Nuevo, conChat = true): Promise<boole
 // ============================================================
 //  EL WEBHOOK: YCloud entrega aquí cada mensaje
 // ============================================================
-export async function webhookYCloud(request: Request, env: Env): Promise<Response> {
+// Lo que entró, para que tu asistente lo atienda (si está encendido).
+export interface Entrada { lead: number; mensaje: number; wa: number; texto: string; tipo: string; media: Media | null; creado: string }
+
+export async function webhookYCloud(request: Request, env: Env, entro: (e: Entrada) => void): Promise<Response> {
   const c = await leerConfig(env);
   if (!c.conectado) return json({ ok: false, error: "no_conectado" }, 404);
   const crudo = new Uint8Array(await request.arrayBuffer());
@@ -309,7 +317,11 @@ export async function webhookYCloud(request: Request, env: Env): Promise<Respons
   try { ev = JSON.parse(new TextDecoder().decode(crudo)); } catch { return json({ ok: true, ignorado: "no es JSON" }); }
   // Si algo falla aquí sale como error y YCloud lo vuelve a intentar (10 s, 30 s, 5 min…): no se pierde.
   switch (ev?.type) {
-    case "whatsapp.inbound_message.received": await entrante(env, c, ev.whatsappInboundMessage); break;
+    case "whatsapp.inbound_message.received": {
+      const e = await entrante(env, c, ev.whatsappInboundMessage);
+      if (e) entro(e);
+      break;
+    }
     case "whatsapp.smb.message.echoes":
     case "whatsapp.smb.message.created": await ecoDelCelular(env, c, ev.whatsappMessage); break;
     case "whatsapp.message.updated": await estadoDeEnvio(env, c, ev.whatsappMessage); break;
@@ -361,20 +373,20 @@ async function cambioDeMensaje(env: Env, m: any, quien: "cliente" | "tu"): Promi
 }
 
 // ---- Alguien te escribió ----
-async function entrante(env: Env, c: ConfigWa, m: any): Promise<void> {
-  if (!m || m.groupId || (m.to && !mismoNumero(m.to, c.numero))) return; // grupos y otros números de tu YCloud
+async function entrante(env: Env, c: ConfigWa, m: any): Promise<Entrada | null> {
+  if (!m || m.groupId || (m.to && !mismoNumero(m.to, c.numero))) return null; // grupos y otros números de tu YCloud
   const tel = e164(m.from), bsuid = texto(m.fromUserId, 80); // bsuid: id de WhatsApp si la persona esconde su número
-  if (!tel && !bsuid) return;
-  if (m.type === "edit" || m.type === "revoke") return cambioDeMensaje(env, m, "cliente");
+  if (!tel && !bsuid) return null;
+  if (m.type === "edit" || m.type === "revoke") { await cambioDeMensaje(env, m, "cliente"); return null; }
   const cont = contenidoDe(m, "cliente");
-  if (!cont || (await esIgnorado(env, tel, bsuid))) return;
+  if (!cont || (await esIgnorado(env, tel, bsuid))) return null;
 
   const perfil = texto(m.customerProfile?.name, 120) ?? (texto(m.customerProfile?.username, 80) ? "@" + texto(m.customerProfile.username, 80) : null);
   let lead = await buscarLead(env, tel, bsuid);
   if (!lead && tel) lead = await rescatarPorNumero(env, tel);
   const anuncio = m.referral ? texto(m.referral.headline ?? m.referral.body ?? m.referral.source_id, 120) : null;
   if (!lead) {
-    if (!c.leadsNuevos || !cont.cuenta) return;
+    if (!cont.cuenta || !(c.leadsNuevos || (await entraPorAsistente(env, !!m.referral, cont.texto)))) return null;
     const bueno = tel ? telefonoCanonico(tel) : null;
     lead = (await upsertLead(env, {
       channel: "whatsapp", externalId: bueno ?? "wa:" + bsuid, name: perfil, phone: bueno,
@@ -385,14 +397,17 @@ async function entrante(env: Env, c: ConfigWa, m: any): Promise<void> {
     const r = await env.DB.prepare("SELECT m.content FROM wa_mensajes w JOIN messages m ON m.id = w.message_id WHERE w.wamid = ?").bind(cont.ref).first<{ content: string }>();
     if (r) cont.texto += " a «" + r.content.replace(/\s+/g, " ").slice(0, 60) + (r.content.length > 60 ? "…" : "") + "»";
   }
+  const wamid = texto(m.wamid, 300), ycloudId = texto(m.id, 100), creado = fechaSql(m.sendTime ?? m.createTime);
   const nuevo = await guardarMensaje(env, {
     leadId: lead, rol: "user", via: "cliente", tipo: cont.tipo, texto: cont.texto, media: cont.media, cuenta: cont.cuenta,
-    wamid: texto(m.wamid, 300), ycloudId: texto(m.id, 100), externo: null, estado: null, creado: fechaSql(m.sendTime ?? m.createTime),
-    destino: tel ?? bsuid, bsuid,
+    wamid, ycloudId, externo: null, estado: null, creado, destino: tel ?? bsuid, bsuid,
   });
-  if (!nuevo) return;
+  if (!nuevo) return null;
   if (perfil) await env.DB.prepare("UPDATE leads SET name = ? WHERE id = ? AND COALESCE(name, '') = ''").bind(perfil, lead).run();
   if (m.referral) await registrarEvento(env, lead, "anuncio_whatsapp", { titulo: anuncio, url: texto(m.referral.source_url, 300), id: texto(m.referral.source_id, 80) });
+  if (!cont.cuenta) return null;
+  const f = await env.DB.prepare("SELECT id, message_id FROM wa_mensajes WHERE wamid = ?1 OR ycloud_id = ?2 LIMIT 1").bind(wamid, ycloudId).first<{ id: number; message_id: number }>();
+  return f ? { lead, mensaje: f.message_id, wa: f.id, texto: cont.texto, tipo: cont.tipo, media: cont.media, creado } : null;
 }
 
 // ---- Respondiste desde la app de tu celular ----
@@ -403,15 +418,33 @@ async function ecoDelCelular(env: Env, c: ConfigWa, m: any): Promise<void> {
   if (m.type === "edit" || m.type === "revoke") return cambioDeMensaje(env, m, "tu");
   const cont = contenidoDe(m, "tu");
   if (!cont || (await esIgnorado(env, tel, bsuid))) return;
-  const lead = await buscarLead(env, tel, bsuid);
+  const cuando = fechaSql(m.sendTime ?? m.createTime);
+  const lead = (await buscarLead(env, tel, bsuid)) ?? (cont.cuenta ? await leEscribistePrimero(env, c, tel, bsuid, cuando) : null);
   if (!lead) return; // le escribiste a alguien que no está en tu CRM: no se guarda
   const nuevo = await guardarMensaje(env, {
     leadId: lead, rol: "assistant", via: "celular", tipo: cont.tipo, texto: cont.texto, media: cont.media, cuenta: cont.cuenta,
     wamid: texto(m.wamid, 300), ycloudId: texto(m.id, 100), externo: null, estado: estadoValido(m.status) ?? "sent",
-    creado: fechaSql(m.sendTime ?? m.createTime), destino: tel ?? bsuid, bsuid,
+    creado: cuando, destino: tel ?? bsuid, bsuid,
   });
   // Si el aviso de «entregado» llegó antes que el mensaje, quedó como de otra herramienta: era tu celular.
-  if (!nuevo) await env.DB.prepare("UPDATE wa_mensajes SET via = 'celular' WHERE wamid = ? AND via = 'api'").bind(texto(m.wamid, 300)).run();
+  if (!nuevo) { await env.DB.prepare("UPDATE wa_mensajes SET via = 'celular' WHERE wamid = ? AND via = 'api'").bind(texto(m.wamid, 300)).run(); return; }
+  // Respondiste tú: el asistente se hace a un lado. Un mensaje que sale en los 5 segundos siguientes es la
+  // bienvenida automática de la app de WhatsApp, no eres tú.
+  const ch = await env.DB.prepare("SELECT entrante_at FROM chats WHERE lead_id = ?").bind(lead).first<{ entrante_at: string | null }>();
+  const seg = ch?.entrante_at ? (deSql(cuando) - deSql(ch.entrante_at)) / 1000 : 999;
+  if (cont.cuenta && !(seg >= 0 && seg <= 5)) await humanoRespondio(env, lead);
+}
+
+// Le escribiste primero, desde tu celular, a alguien que no está en tu CRM. Si tu asistente le responde a todos,
+// esa persona entra con lo que le dijiste: cuando conteste, el asistente ya sabe que la estás atendiendo tú y no se
+// presenta en la mitad. Los mensajes viejos que WhatsApp entrega al conectar no crean a nadie.
+async function leEscribistePrimero(env: Env, c: ConfigWa, tel: string | null, bsuid: string | null, cuando: string): Promise<number | null> {
+  if (!c.leadsNuevos || Date.now() - deSql(cuando) > 15 * 60000) return null;
+  const a = await leerAsistente(env);
+  if (!a.encendido || a.ritmo.quien !== "todos") return null;
+  const bueno = tel ? telefonoCanonico(tel) : null;
+  return (tel ? await rescatarPorNumero(env, tel, "le escribiste por WhatsApp a ese número") : null)
+    ?? (await upsertLead(env, { channel: "whatsapp", externalId: bueno ?? "wa:" + bsuid, phone: bueno, source: "WhatsApp (le escribiste tú)" })).id;
 }
 
 // ---- En qué va lo que enviaste: enviado, entregado, leído o falló ----
@@ -447,10 +480,12 @@ async function estadoDeEnvio(env: Env, c: ConfigWa, m: any): Promise<void> {
   if ((!tel && !bsuid) || !cont || (await esIgnorado(env, tel, bsuid))) return;
   const lead = await buscarLead(env, tel, bsuid);
   if (!lead) return;
-  await guardarMensaje(env, {
+  const nuevo = await guardarMensaje(env, {
     leadId: lead, rol: "assistant", via: "api", tipo: cont.tipo, texto: cont.texto, media: cont.media, cuenta: cont.cuenta,
     wamid, ycloudId: id, externo: null, estado, creado: fechaSql(d.sendTime ?? d.createTime), destino: tel ?? bsuid, bsuid,
   });
+  // Alguien le respondió desde otra herramienta: el asistente se hace a un lado. Una campaña (plantilla) no cuenta.
+  if (nuevo && cont.cuenta && d.type !== "template") await humanoRespondio(env, lead);
 }
 
 async function aplicarEstado(env: Env, f: FilaWa, estado: string, id: string | null, wamid: string | null, m: any): Promise<void> {
@@ -515,7 +550,10 @@ export async function rutasWhatsApp(request: Request, env: Env, url: URL): Promi
   if (m && get) return hilo(env, Number(m[1]), Number(url.searchParams.get("antes")) || 0);
   m = p.match(/^\/torre\/api\/chat\/(\d+)\/atendido$/);
   if (m && post) {
-    await env.DB.prepare("UPDATE chats SET sin_responder = 0 WHERE lead_id = ?").bind(Number(m[1])).run();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE chats SET sin_responder = 0 WHERE lead_id = ?").bind(Number(m[1])),
+      env.DB.prepare("UPDATE as_chats SET avisar = NULL, avisar_at = NULL, pendiente = NULL, fallo = NULL WHERE lead_id = ?").bind(Number(m[1])),
+    ]);
     return json({ ok: true, mensaje: "Marcado como atendido." });
   }
   m = p.match(/^\/torre\/api\/chat\/(\d+)\/personal$/);
@@ -616,6 +654,8 @@ async function desconectar(env: Env): Promise<Response> {
 }
 
 // ---------- Lista, hilo y pulso ----------
+// Los que esperan que hagas algo: te escribieron y nadie ha respondido, o tu asistente te necesita.
+const CUENTA_PENDIENTES = "SELECT COUNT(*) AS n FROM (SELECT lead_id FROM chats WHERE sin_responder = 1 UNION SELECT lead_id FROM as_chats WHERE avisar IS NOT NULL)";
 async function listaChats(env: Env, url: URL): Promise<Response> {
   const c = await leerConfig(env);
   const filtro = url.searchParams.get("filtro") || "todos";
@@ -623,7 +663,7 @@ async function listaChats(env: Env, url: URL): Promise<Response> {
   const pagina = Math.max(1, Math.floor(Number(url.searchParams.get("pagina")) || 1));
   const where: string[] = [];
   const binds: unknown[] = [];
-  if (filtro === "sin_responder") where.push("c.sin_responder = 1");
+  if (filtro === "sin_responder") where.push("(c.sin_responder = 1 OR a.avisar IS NOT NULL)");
   if (filtro === "seguimiento") where.push("l.status = 'seguimiento'");
   if (q) {
     const like = `%${q}%`;
@@ -633,16 +673,18 @@ async function listaChats(env: Env, url: URL): Promise<Response> {
   }
   const rs = await env.DB.batch([
     env.DB.prepare(
-      `SELECT c.lead_id AS id, l.name, l.phone, l.status, c.ult_id, c.ult_rol, c.ult_texto, c.ult_at, c.sin_responder
-       FROM chats c JOIN leads l ON l.id = c.lead_id ${where.length ? "WHERE " + where.join(" AND ") : ""}
+      `SELECT c.lead_id AS id, l.name, l.phone, l.status, c.ult_id, c.ult_rol, c.ult_via, c.ult_texto, c.ult_at, c.sin_responder, a.avisar IS NOT NULL AS avisar
+       FROM chats c JOIN leads l ON l.id = c.lead_id LEFT JOIN as_chats a ON a.lead_id = c.lead_id ${where.length ? "WHERE " + where.join(" AND ") : ""}
        ORDER BY c.ult_at DESC LIMIT ${PAGINA + 1} OFFSET ${(pagina - 1) * PAGINA}`
     ).bind(...binds),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM chats WHERE sin_responder = 1"),
+    env.DB.prepare(CUENTA_PENDIENTES),
     env.DB.prepare("SELECT 1 AS si FROM chats LIMIT 1"),
+    env.DB.prepare("SELECT json_extract(value, '$.perfil.nombre') AS n FROM config WHERE key = 'asistente'"),
   ]);
   const filas = (rs[0].results ?? []) as unknown[];
   return json({
     ok: true, llave: !!llaveYC(env), conectado: c.conectado, numero: c.numero, hay_chats: !!rs[2].results?.length,
+    asistente: ((rs[3].results?.[0] ?? {}) as { n?: string }).n || "",
     conversaciones: filas.slice(0, PAGINA), hay_mas: filas.length > PAGINA,
     sin_responder: ((rs[1].results?.[0] ?? {}) as { n?: number }).n ?? 0,
   });
@@ -656,6 +698,7 @@ async function hilo(env: Env, leadId: number, antes: number): Promise<Response> 
   const lead = await env.DB.prepare("SELECT id, name, phone, email, status, channel, source FROM leads WHERE id = ?").bind(leadId)
     .first<{ id: number; name: string | null; phone: string | null; status: string; channel: string }>();
   if (!lead) return json({ ok: false, error: "not_found" }, 404);
+  const asistente = await estadoEnChat(env, lead);
   const rs = await env.DB.batch([
     env.DB.prepare(
       `SELECT m.id, m.role, m.content, m.channel, m.created_at, w.id AS wid, w.via, w.tipo, w.estado, w.error, w.media
@@ -664,6 +707,7 @@ async function hilo(env: Env, leadId: number, antes: number): Promise<Response> 
     ).bind(...(antes ? [leadId, antes] : [leadId])),
     env.DB.prepare("SELECT ult_id, entrante_at, sin_responder, destino FROM chats WHERE lead_id = ?").bind(leadId),
     env.DB.prepare("SELECT value FROM config WHERE key = 'wa_numero'"),
+    env.DB.prepare(MARCA_AS).bind(leadId),
   ]);
   const filas = (rs[0].results ?? []) as unknown as FilaHilo[];
   const chat = (rs[1].results?.[0] ?? null) as { ult_id: number; entrante_at: string | null; sin_responder: number; destino: string | null } | null;
@@ -678,7 +722,7 @@ async function hilo(env: Env, leadId: number, antes: number): Promise<Response> 
   });
   const whatsapp = normalizarTelefono(lead.phone, paisTelefono(env)) ?? (chat?.destino?.startsWith("+") ? chat.destino : null);
   return json({
-    ok: true, lead, whatsapp, mensajes, hay_mas: filas.length > PAGINA, ult_id: chat?.ult_id ?? 0, sin_responder: chat?.sin_responder === 1,
+    ok: true, lead, whatsapp, mensajes, asistente, marca_as: ((rs[3].results?.[0] ?? {}) as { m?: string }).m ?? "", hay_mas: filas.length > PAGINA, ult_id: chat?.ult_id ?? 0, sin_responder: chat?.sin_responder === 1,
     conectado: !!rs[2].results?.length, escribio: !!chat?.entrante_at, ventana_hasta: hasta > Date.now() ? new Date(hasta).toISOString() : null,
   });
 }
@@ -686,12 +730,13 @@ async function hilo(env: Env, leadId: number, antes: number): Promise<Response> 
 // Lo que la página pregunta cada pocos segundos: lee unas pocas filas, no la conversación.
 async function pulso(env: Env, leadId: number): Promise<Response> {
   const rs = await env.DB.batch([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM chats WHERE sin_responder = 1"),
+    env.DB.prepare(CUENTA_PENDIENTES),
     env.DB.prepare("SELECT lead_id, ult_id, ult_at FROM chats ORDER BY ult_at DESC LIMIT 1"),
     env.DB.prepare("SELECT 1 AS si FROM config WHERE key = 'wa_secreto'"),
     ...(leadId ? [
       env.DB.prepare("SELECT ult_id, sin_responder FROM chats WHERE lead_id = ?").bind(leadId),
-      env.DB.prepare("SELECT message_id AS id, estado, error FROM wa_mensajes WHERE lead_id = ? AND via <> 'cliente' ORDER BY id DESC LIMIT 12").bind(leadId),
+      env.DB.prepare("SELECT message_id AS id, estado, error FROM wa_mensajes WHERE lead_id = ? AND via <> 'cliente' ORDER BY wa_mensajes.id DESC LIMIT 12").bind(leadId),
+      env.DB.prepare(MARCA_AS).bind(leadId),
     ] : []),
   ]);
   const u = (rs[1].results?.[0] ?? null) as { lead_id: number; ult_id: number; ult_at: string } | null;
@@ -700,50 +745,65 @@ async function pulso(env: Env, leadId: number): Promise<Response> {
     ok: true, sin_responder: ((rs[0].results?.[0] ?? {}) as { n?: number }).n ?? 0,
     conectado: !!rs[2].results?.length,
     marca: u ? `${u.lead_id}-${u.ult_id}-${u.ult_at}` : "",
-    chat: c ? { ult_id: c.ult_id, sin_responder: c.sin_responder === 1, estados: rs[4].results ?? [] } : null,
+    chat: c ? { ult_id: c.ult_id, sin_responder: c.sin_responder === 1, estados: rs[4].results ?? [], marca_as: ((rs[5].results?.[0] ?? {}) as { m?: string }).m ?? "" } : null,
   });
 }
 
 // ---------- Responder ----------
-async function enviarTexto(env: Env, leadId: number, body: Record<string, unknown>): Promise<Response> {
-  const t = texto(body.texto, 20000);
-  if (!t) return json({ ok: false, mensaje: "Escribe el mensaje." }, 400);
-  if (t.length > MAX_TEXTO) return json({ ok: false, mensaje: "Es muy largo para WhatsApp: máximo " + MAX_TEXTO + " letras." }, 400);
-  const c = await leerConfig(env);
-  if (!c.conectado || !llaveYC(env)) return json({ ok: false, mensaje: "Primero conecta tu WhatsApp (botón «Conexión»)." }, 400);
-  const chat = await env.DB.prepare("SELECT destino, bsuid, entrante_at FROM chats WHERE lead_id = ?").bind(leadId)
-    .first<{ destino: string | null; bsuid: string | null; entrante_at: string | null }>();
-  const abierta = !!chat?.entrante_at && deSql(chat.entrante_at) + VENTANA_MS > Date.now();
-  if (!chat?.destino || !abierta) return json({ ok: false, mensaje: motivo("131047", null, "") }, 400);
+export interface Envio {
+  leadId: number; texto: string; via: "crm" | "asistente";
+  externo: string; // marca única: con la misma marca nunca sale dos veces
+  plantilla?: { nombre: string; idioma: string; parametros: string[] };
+  ms?: number;
+}
+export interface Enviado { ok: boolean; id: number; mensaje: string; repetido?: boolean; dudoso?: boolean; estado?: string | null }
 
-  // Primero queda guardado con una marca única; después sale. Así un doble toque o un corte de internet
-  // nunca lo manda dos veces.
-  const marca = /^[A-Za-z0-9-]{8,40}$/.test(String(body.envio ?? "")) ? String(body.envio) : crypto.randomUUID();
-  const externo = `crm-${leadId}-${marca}`;
+// Primero queda guardado con una marca única; después sale. Así un doble toque o un corte de internet
+// nunca lo manda dos veces.
+export async function enviarMensaje(env: Env, c: ConfigWa, e: Envio): Promise<Enviado> {
+  const no = (mensaje: string): Enviado => ({ ok: false, id: 0, mensaje });
+  if (!c.conectado || !llaveYC(env)) return no("Primero conecta tu WhatsApp (botón «Conexión»).");
+  const x = await env.DB.prepare("SELECT l.phone, c.destino, c.bsuid, c.entrante_at FROM leads l LEFT JOIN chats c ON c.lead_id = l.id WHERE l.id = ?").bind(e.leadId)
+    .first<{ phone: string | null; destino: string | null; bsuid: string | null; entrante_at: string | null }>();
+  const abierta = !!x?.entrante_at && deSql(x.entrante_at) + VENTANA_MS > Date.now();
+  const destino = x?.destino ?? (e.plantilla ? normalizarTelefono(x?.phone, paisTelefono(env)) : null);
+  if (!e.plantilla && (!x?.destino || !abierta)) return no(motivo("131047", null, ""));
+  if (!destino) return no("Esta persona no tiene un WhatsApp válido.");
+
   const n: Nuevo = {
-    leadId, rol: "assistant", via: "crm", tipo: "text", texto: t, media: null, cuenta: true, wamid: null, ycloudId: null, externo,
-    estado: "enviando", creado: fechaSql(Date.now()), destino: chat.destino, bsuid: chat.bsuid,
+    leadId: e.leadId, rol: "assistant", via: e.via, tipo: e.plantilla ? "template" : "text", texto: e.texto, media: null, cuenta: true, wamid: null, ycloudId: null,
+    externo: e.externo, estado: "enviando", creado: fechaSql(Date.now()), destino, bsuid: x?.bsuid ?? null,
   };
-  if (!(await guardarMensaje(env, n, false))) return json({ ok: true, repetido: true });
-  const fila = await env.DB.prepare("SELECT id, message_id FROM wa_mensajes WHERE externo = ?").bind(externo).first<{ id: number; message_id: number }>();
+  const nuevo = await guardarMensaje(env, n, false);
+  const fila = await env.DB.prepare("SELECT id, message_id, estado FROM wa_mensajes WHERE externo = ?").bind(e.externo).first<{ id: number; message_id: number; estado: string | null }>();
+  if (!nuevo) return { ok: true, repetido: true, id: fila?.message_id ?? 0, estado: fila?.estado, mensaje: "" };
   const r = await yc(env, "POST", "/whatsapp/messages/sendDirectly", {
-    from: c.numero, ...(chat.destino.startsWith("+") ? { to: chat.destino } : { recipient: chat.destino }), type: "text", text: { body: t, preview_url: true }, externalId: externo,
-  });
+    from: c.numero, ...(destino.startsWith("+") ? { to: destino } : { recipient: destino }), externalId: e.externo,
+    ...(e.plantilla
+      ? {
+          type: "template",
+          template: {
+            name: e.plantilla.nombre, language: { code: e.plantilla.idioma, policy: "deterministic" },
+            ...(e.plantilla.parametros.length ? { components: [{ type: "body", parameters: e.plantilla.parametros.map((t) => ({ type: "text", text: t })) }] } : {}),
+          },
+        }
+      : { type: "text", text: { body: e.texto, preview_url: true } }),
+  }, e.ms);
   if (r.ok) {
     await env.DB.batch([
       env.DB.prepare(
         `UPDATE OR IGNORE wa_mensajes SET estado = CASE WHEN estado IN ('enviando','dudoso') THEN 'accepted' ELSE estado END,
            wamid = COALESCE(wamid, ?), ycloud_id = COALESCE(ycloud_id, ?) WHERE externo = ?`
-      ).bind(texto(r.datos?.wamid, 300), texto(r.datos?.id, 100), externo),
+      ).bind(texto(r.datos?.wamid, 300), texto(r.datos?.id, 100), e.externo),
       sentenciaChat(env, n),
     ]);
-    return json({ ok: true, id: fila?.message_id ?? 0 });
+    return { ok: true, id: fila?.message_id ?? 0, mensaje: "" };
   }
   if (r.status === 0 || r.status >= 500) {
     // No se sabe si alcanzó a salir: se deja marcado y YCloud lo confirma después si salió.
     await env.DB.prepare("UPDATE wa_mensajes SET estado = 'dudoso', error = ? WHERE externo = ? AND estado = 'enviando'")
-      .bind("No supe si alcanzó a salir. Revisa en tu celular antes de repetirlo.", externo).run();
-    return json({ ok: true, id: fila?.message_id ?? 0, mensaje: "YCloud no respondió a tiempo: revisa en tu celular si salió antes de repetirlo." });
+      .bind("No supe si alcanzó a salir. Revisa en tu celular antes de repetirlo.", e.externo).run();
+    return { ok: true, dudoso: true, id: fila?.message_id ?? 0, mensaje: "YCloud no respondió a tiempo: revisa en tu celular si salió antes de repetirlo." };
   }
   // Rechazado con motivo claro: no queda en la conversación.
   if (fila) {
@@ -752,7 +812,21 @@ async function enviarTexto(env: Env, leadId: number, body: Record<string, unknow
       env.DB.prepare("DELETE FROM messages WHERE id = ?").bind(fila.message_id),
     ]);
   }
-  return json({ ok: false, mensaje: r.mensaje }, 400);
+  return no(r.mensaje);
+}
+
+// Respondes tú desde el CRM.
+async function enviarTexto(env: Env, leadId: number, body: Record<string, unknown>): Promise<Response> {
+  const t = texto(body.texto, 20000);
+  if (!t) return json({ ok: false, mensaje: "Escribe el mensaje." }, 400);
+  if (t.length > MAX_TEXTO) return json({ ok: false, mensaje: "Es muy largo para WhatsApp: máximo " + MAX_TEXTO + " letras." }, 400);
+  const marca = /^[A-Za-z0-9-]{8,40}$/.test(String(body.envio ?? "")) ? String(body.envio) : crypto.randomUUID();
+  await apartarAsistente(env, leadId);
+  const r = await enviarMensaje(env, await leerConfig(env), { leadId, texto: t, via: "crm", externo: `crm-${leadId}-${marca}` });
+  if (!r.ok) return json({ ok: false, mensaje: r.mensaje }, 400);
+  if (r.repetido) return json({ ok: true, repetido: true });
+  await humanoRespondio(env, leadId);
+  return json({ ok: true, id: r.id, ...(r.mensaje ? { mensaje: r.mensaje } : {}) });
 }
 
 // ---------- «Es personal»: sacar a un contacto del CRM ----------
@@ -771,7 +845,7 @@ async function quitarPersonal(env: Env, leadId: number): Promise<Response> {
   if (!clave) return json({ ok: false, mensaje: "No encontré su número." }, 400);
   await env.DB.batch([
     env.DB.prepare("INSERT OR REPLACE INTO wa_ignorados (telefono, bsuid, nombre) VALUES (?, ?, ?)").bind(clave, l.bsuid, l.name),
-    ...["wa_mensajes", "chats", "messages", "events"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE lead_id = ?`).bind(leadId)),
+    ...["wa_mensajes", "as_chats", "as_preguntas", "chats", "messages", "events"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE lead_id = ?`).bind(leadId)),
     env.DB.prepare("DELETE FROM leads WHERE id = ?").bind(leadId),
   ]);
   return json({ ok: true, mensaje: (l.name || clave) + " salió de tu CRM. En tu WhatsApp sigue igual." });
@@ -783,20 +857,26 @@ const SE_VEN = new Set([
   "image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/3gpp", "video/webm",
   "audio/ogg", "audio/opus", "audio/mpeg", "audio/mp4", "audio/aac", "audio/amr", "audio/webm", "audio/wav",
 ]);
+// Trae el archivo de YCloud. Tu llave solo viaja a YCloud, nunca a otra dirección.
+export async function traerMedia(env: Env, md: Media | null): Promise<Response | null> {
+  let u: URL | null = null;
+  try { u = md ? new URL(md.link) : null; } catch { /* link dañado */ }
+  if (!u || u.origin !== new URL(baseYC(env)).origin) return null;
+  const r = await fetch(u.toString(), { headers: { "X-API-Key": llaveYC(env) }, redirect: "manual", signal: AbortSignal.timeout(20000) });
+  const a = r.headers.get("location");
+  return r.status >= 300 && r.status < 400 && a ? fetch(new URL(a, u).toString(), { signal: AbortSignal.timeout(20000) }) : r;
+}
+
 async function archivo(env: Env, id: number): Promise<Response> {
   const w = await env.DB.prepare("SELECT media FROM wa_mensajes WHERE id = ?").bind(id).first<{ media: string | null }>();
-  let md: Media | null = null, u: URL | null = null;
-  try { md = JSON.parse(w?.media || "null") as Media; u = md ? new URL(md.link) : null; } catch { /* sin archivo */ }
-  // Tu llave solo viaja a YCloud, nunca a otra dirección.
-  if (!md || !u || u.origin !== new URL(baseYC(env)).origin) return json({ ok: false, mensaje: "Este mensaje no tiene archivo." }, 404);
-  let r: Response;
+  let md: Media | null = null, r: Response | null;
+  try { md = JSON.parse(w?.media || "null") as Media; } catch { /* sin archivo */ }
   try {
-    r = await fetch(u.toString(), { headers: { "X-API-Key": llaveYC(env) }, redirect: "manual", signal: AbortSignal.timeout(20000) });
-    const a = r.headers.get("location");
-    if (r.status >= 300 && r.status < 400 && a) r = await fetch(new URL(a, u).toString(), { signal: AbortSignal.timeout(20000) });
+    r = await traerMedia(env, md);
   } catch {
     return json({ ok: false, mensaje: "No pude traerlo de YCloud. Intenta en un minuto." }, 502);
   }
+  if (!md || !r) return json({ ok: false, mensaje: "Este mensaje no tiene archivo." }, 404);
   if (!r.ok || !r.body) {
     // Llave mala o YCloud caído: se puede reintentar. Lo demás (vencido o borrado) ya no vuelve.
     if (r.status === 401 || r.status === 429 || r.status >= 500) return json({ ok: false, mensaje: motivo("", null, "", r.status) }, 502);

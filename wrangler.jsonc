@@ -7,6 +7,12 @@
   "compatibility_date": "2026-06-01",
   "observability": { "enabled": true },
 
+  // El reloj de tu asistente: cada 5 minutos revisa si hay que volver a escribirle a alguien.
+  // El plan gratis de Cloudflare permite 5 relojes en toda tu cuenta: este usa 1.
+  "triggers": { "crons": ["*/5 * * * *"] },
+  // Para que entienda las notas de voz (gratis, unas 3 horas de audio al día).
+  "ai": { "binding": "AI" },
+
   // La base de datos donde viven tus leads (Cloudflare D1, plan gratis).
   // El "database_id" de abajo es de RELLENO. Se cambia al instalar:
   //   - Con el botón "Deploy to Cloudflare": se crea y se llena SOLO. No toques nada.
@@ -50,6 +56,11 @@
     "BREVO_LISTA_ID": ""
   }
 
+  // ---- TU WHATSAPP Y TU ASISTENTE (opcional) ----
+  // La guía paso a paso está dentro de tu CRM, en la pestaña Asistente. Son 2 secretos:
+  //   npx wrangler secret put YCLOUD_API_KEY     -> une tu WhatsApp con el CRM (ycloud.com → Developers → API key)
+  //   npx wrangler secret put ANTHROPIC_API_KEY  -> la inteligencia de tu asistente (platform.claude.com → API keys)
+  //
   // ---- AVISOS A TU CORREO (opcional, gratis con Brevo: 300 correos al día) ----
   // Son 2 secretos (no van aquí para que no queden en GitHub). Córrelos una vez:
   //   npx wrangler secret put BREVO_API_KEY   -> tu clave de API de Brevo (app.brevo.com → SMTP y API → Claves API)

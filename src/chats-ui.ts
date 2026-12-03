@@ -174,7 +174,7 @@ export const CHATS_JS = String.raw`
     var turno = ++chatCarga;
     return api('/torre/api/chats?' + ps.toString()).then(function(d){
       if(!d.ok || turno !== chatCarga) return;
-      WA.conectado = d.conectado; WA.hay = d.hay_chats; WA.llave = d.llave; WA.numero = d.numero;
+      WA.conectado = d.conectado; WA.hay = d.hay_chats; WA.llave = d.llave; WA.numero = d.numero; WA.asistente = d.asistente || '';
       pintarBadge(d.sin_responder);
       var ver = d.conectado || d.hay_chats;
       $('chats').hidden = !ver; $('chatsCfg').hidden = !ver;
@@ -190,9 +190,9 @@ export const CHATS_JS = String.raw`
     var vacio = $('chatBuscar').value.trim() ? 'Nadie con ese nombre o número.' : chatFiltro === 'sin_responder' ? 'Nadie espera respuesta: vas al día.' : chatFiltro === 'seguimiento' ? 'Nadie en seguimiento te ha escrito.' : 'Todavía no hay conversaciones. Pídele a alguien que te escriba a ' + (WA.numero || 'tu WhatsApp') + ' y aparece aquí.';
     $('convs').innerHTML = (chatLista.length ? chatLista.map(function(c){
       return '<div class="conv' + (c.id === chatId ? ' on' : '') + '" data-id="' + c.id + '"><div class="av">' + esc(iniciales(c.name)) + '</div>' +
-        '<div class="min"><div class="nm"><span class="tx">' + esc(nombreChat(c)) + '</span>' + (c.sin_responder ? '<span class="pend" title="Te escribió y nadie le ha respondido"></span>' : '') +
+        '<div class="min"><div class="nm"><span class="tx">' + esc(nombreChat(c)) + '</span>' + (c.sin_responder ? '<span class="pend" title="Te escribió y nadie le ha respondido"></span>' : '') + (c.avisar ? '<span class="cmp" title="' + esc(WA.asistente || 'Tu asistente') + ' te necesita aquí">🔔</span>' : '') +
         '<span class="tm" title="' + esc(fmtFecha(c.ult_at)) + '">' + esc(rel(c.ult_at)) + '</span></div>' +
-        '<div class="pv">' + (c.ult_rol === 'user' ? '' : '<b>Tú:</b> ') + esc(c.ult_texto || '') + '</div>' +
+        '<div class="pv">' + (c.ult_rol === 'user' ? '' : c.ult_via === 'asistente' ? '<b>🤖</b> ' : '<b>Tú:</b> ') + esc(c.ult_texto || '') + '</div>' +
         '<span class="chip st-' + esc(c.status) + '">' + esc(NOMBRES[c.status] || c.status) + '</span></div></div>';
     }).join('') : '<div class="empty">' + esc(vacio) + '</div>') + (hayMas ? '<div class="mas"><button class="btn ghost mini" type="button" id="chatMas">Ver más</button></div>' : '');
   }
@@ -238,7 +238,7 @@ export const CHATS_JS = String.raw`
     }).catch(function(){ if(chatId === id && !chatDatos) $('cthread').innerHTML = '<div class="empty">No pude abrir el chat. Revisa tu internet.</div>'; });
   }
   function pintarHilo(){
-    $('cthread').innerHTML = '<div class="thead" id="chatCab"></div><div class="hilo" id="chatHilo"></div><div class="tfoot" id="chatPie"></div>';
+    $('cthread').innerHTML = '<div class="thead" id="chatCab"></div><div id="chatAs"></div><div class="hilo" id="chatHilo"></div><div class="tfoot" id="chatPie"></div>';
     pintarCabeza(); pintarPie(); pintarMensajes(true);
   }
   function pintarCabeza(){
@@ -248,8 +248,10 @@ export const CHATS_JS = String.raw`
       (d.sin_responder ? '<button class="btn ghost solo-pc" type="button" data-a="atendido">✓ Atendido</button>' : '') +
       '<button class="btn ghost" type="button" data-a="ficha">Ver ficha</button>' +
       '<button class="btn ghost" type="button" data-a="mas" aria-label="Más opciones">⋯</button>';
+    $('chatAs').innerHTML = franjaAs(d);
   }
   var VIA = { celular: 'desde tu celular', api: 'desde YCloud' };
+  function viaTxt(m){ return m.via === 'asistente' ? '🤖 ' + esc((chatDatos.asistente && chatDatos.asistente.nombre) || WA.asistente || 'Asistente') : VIA[m.via] || ''; }
   function marcaEnvio(m){
     if(m.estado === 'read') return '<span class="tk leido" title="Lo leyó">✓✓</span>';
     if(m.estado === 'delivered') return '<span class="tk" title="Le llegó">✓✓</span>';
@@ -279,7 +281,7 @@ export const CHATS_JS = String.raw`
       var txt = m.media ? (m.media.pie || '') : m.texto;
       out += '<div class="msg ' + (mio ? 'assistant' : 'user') + (falla ? ' mal' : '') + '">' + htmlMedia(m) + (txt ? conLinks(txt) : '') +
         (falla ? '<span class="falla">⚠️ ' + esc(falla) + '</span>' : '') +
-        '<span class="t"><span>' + esc(horaDe(m.at)) + (mio && VIA[m.via] ? ' · ' + VIA[m.via] : '') + (m.canal && m.canal !== 'whatsapp' ? ' · ' + esc(m.canal) : '') + '</span>' + (mio && !falla ? marcaEnvio(m) : '') + '</span></div>';
+        '<span class="t"><span>' + esc(horaDe(m.at)) + (mio && viaTxt(m) ? ' · ' + viaTxt(m) : '') + (m.canal && m.canal !== 'whatsapp' ? ' · ' + esc(m.canal) : '') + '</span>' + (mio && !falla ? marcaEnvio(m) : '') + '</span></div>';
     });
     h.innerHTML = out || '<div class="empty">Sin mensajes todavía.</div>';
     h.scrollTop = abajo ? h.scrollHeight : (alFinal === null ? topAntes + (h.scrollHeight - altoAntes) : topAntes);
@@ -338,6 +340,7 @@ export const CHATS_JS = String.raw`
   $('cthread').addEventListener('click', function(e){
     var ver = e.target.closest('[data-ver]'); if(ver){ verMedia(ver.closest('.med'), true); return; }
     var im = e.target.closest('.med img'); if(im){ window.open(im.src, '_blank', 'noopener'); return; }
+    var fr = e.target.closest('[data-franja]'); if(fr){ franjaAccion(fr); return; }
     var a = e.target.closest('[data-a]'); if(!a) return;
     var que = a.getAttribute('data-a'), id = chatId;
     if(que === 'volver'){ cerrarHilo(); return; }
@@ -432,36 +435,41 @@ export const CHATS_JS = String.raw`
     '<li><b>Guárdala en Cloudflare.</b> Entra a dash.cloudflare.com → Workers y Pages → tu CRM → Settings (Configuración) → Variables and Secrets (Variables y secretos) → Add (Agregar). Tipo <b>Secret</b>, nombre <code>YCLOUD_API_KEY</code>, valor tu llave. Toca Deploy. No se la mandes a nadie ni la subas a GitHub.</li></ol>';
   function pintarConexion(){
     var w = $('waConectar'); w.hidden = false; $('chats').hidden = true; $('chatsBar').hidden = true;
-    w.innerHTML = '<h3>Conecta tu WhatsApp y responde desde aquí</h3><p>Con tu mismo número. Tu celular sigue funcionando igual y lo que respondas allá también aparece aquí. Se hace una sola vez.</p><div id="waPaso"><div class="empty">Revisando…</div></div>';
-    api('/torre/api/whatsapp').then(function(d){ if(d.ok) pintarPaso(d); }).catch(function(){ $('waPaso').innerHTML = '<div class="empty">No pude conectar. Revisa tu internet y toca Actualizar.</div>'; });
+    w.innerHTML = '<h3>Conecta tu WhatsApp y responde desde aquí</h3><p>Con tu mismo número. Tu celular sigue funcionando igual y lo que respondas allá también aparece aquí. Se hace una sola vez.</p><div></div>';
+    guiaWhatsApp(w.lastChild, function(){ w.hidden = true; cargarChats(); });
   }
-  function pintarPaso(d){
-    var p = $('waPaso'); if(!p) return;
+  /* La guía completa dentro de «p»; al conectar llama a «listo». También la usa el paso 1 del asistente. */
+  function guiaWhatsApp(p, listo){
+    p.innerHTML = '<div class="empty">Revisando…</div>';
+    api('/torre/api/whatsapp').then(function(d){ if(d.ok) pintarPaso(p, listo, d); }).catch(function(){ p.innerHTML = '<div class="empty">No pude conectar. Revisa tu internet y toca Actualizar.</div>'; });
+  }
+  function pintarPaso(p, listo, d){
     if(!d.llave){
-      p.innerHTML = YC_PASOS + '<button class="btn" type="button" id="waSeguir">Ya la guardé, seguir</button><p class="mail-msg" style="margin:12px 0 0;">Meta regala 1.000 respuestas al mes por número y después cobra por cada una. Lo que respondes desde tu celular no tiene costo.</p>';
-      p.querySelector('#waSeguir').addEventListener('click', function(){
+      p.innerHTML = YC_PASOS + '<button class="btn" type="button" data-wa="seguir">Ya la guardé, seguir</button><p class="mail-msg" style="margin:12px 0 0;">Meta regala 1.000 respuestas al mes por número y después cobra por cada una. Lo que respondes desde tu celular no tiene costo.</p>';
+      p.querySelector('[data-wa=seguir]').addEventListener('click', function(){
         var b = this; b.disabled = true; b.textContent = 'Revisando…';
-        api('/torre/api/whatsapp').then(function(r){ if(r.ok && !r.llave) aviso('Todavía no veo la llave. Revisa que se llame YCLOUD_API_KEY y que hayas tocado Deploy en Cloudflare.'); pintarPaso(r); }).catch(function(){ b.disabled = false; b.textContent = 'Ya la guardé, seguir'; });
+        api('/torre/api/whatsapp').then(function(r){ if(r.ok && !r.llave) aviso('Todavía no veo la llave. Revisa que se llame YCLOUD_API_KEY y que hayas tocado Deploy en Cloudflare.'); pintarPaso(p, listo, r); }).catch(function(){ b.disabled = false; b.textContent = 'Ya la guardé, seguir'; });
       });
       return;
     }
     var nums = d.numeros || [];
     if(d.error || !nums.length){
-      p.innerHTML = '<p class="mail-msg' + (d.error ? ' err' : '') + '" style="font-size:13.5px;">' + esc(d.error || 'Tu llave funciona, pero en tu cuenta de YCloud todavía no hay un WhatsApp conectado. Haz el paso 3 y vuelve.') + '</p>' + YC_PASOS + '<button class="btn" type="button" id="waOtra">Revisar otra vez</button>';
-      p.querySelector('#waOtra').addEventListener('click', pintarConexion);
+      p.innerHTML = '<p class="mail-msg' + (d.error ? ' err' : '') + '" style="font-size:13.5px;">' + esc(d.error || 'Tu llave funciona, pero en tu cuenta de YCloud todavía no hay un WhatsApp conectado. Haz el paso 3 y vuelve.') + '</p>' + YC_PASOS + '<button class="btn" type="button" data-wa="otra">Revisar otra vez</button>';
+      p.querySelector('[data-wa=otra]').addEventListener('click', function(){ guiaWhatsApp(p, listo); });
       return;
     }
     p.innerHTML = '<p style="margin:0 0 10px;font-size:13.5px;color:var(--ink2);">Tu llave funciona. Elige el número que quieres ver aquí:</p>' + nums.map(function(n){
       return '<div class="wnum"><div class="q"><b>' + esc(n.numero) + '</b><span>' + esc(n.nombre || '') + (n.estado && n.estado !== 'CONNECTED' ? ' · en YCloud aparece ' + esc(n.estado) : '') + '</span></div><button class="btn mini" type="button" data-num="' + esc(n.numero) + '">Conectar</button></div>';
-    }).join('') + '<label class="wopt"><input type="checkbox" id="waTodos" checked><span><b>Guardar como lead a quien me escriba por primera vez.</b> Quítale la marca si con ese número también hablas con familia y amigos: así solo se guardan los chats de quienes ya están en tu CRM.</span></label><div class="mail-msg" id="waMsg"></div>';
-    p.addEventListener('click', function(e){
+    }).join('') + '<label class="wopt"><input type="checkbox" data-wa="todos" checked><span><b>Guardar como lead a quien me escriba por primera vez.</b> Quítale la marca si con ese número también hablas con familia y amigos: así solo se guardan los chats de quienes ya están en tu CRM.</span></label><div class="mail-msg" data-wa="msg"></div>';
+    p.onclick = function(e){
       var b = e.target.closest('[data-num]'); if(!b || b.disabled) return;
       b.disabled = true; b.textContent = 'Conectando…';
-      post('/torre/api/whatsapp/conectar', { numero: b.getAttribute('data-num'), leads_nuevos: $('waTodos').checked }).then(function(r){
-        if(!r.ok){ b.disabled = false; b.textContent = 'Conectar'; var m = $('waMsg'); m.className = 'mail-msg err'; m.textContent = r.mensaje || 'No se pudo conectar.'; return; }
-        aviso(r.mensaje); $('waConectar').hidden = true; cargarChats();
-      }).catch(function(){ b.disabled = false; b.textContent = 'Conectar'; });
-    });
+      var no = function(t){ b.disabled = false; b.textContent = 'Conectar'; var m = p.querySelector('[data-wa=msg]'); m.className = 'mail-msg err'; m.textContent = t; };
+      post('/torre/api/whatsapp/conectar', { numero: b.getAttribute('data-num'), leads_nuevos: p.querySelector('[data-wa=todos]').checked }).then(function(r){
+        if(!r.ok){ no(r.mensaje || 'No se pudo conectar.'); return; }
+        aviso(r.mensaje); listo();
+      }).catch(function(){ no('No pude conectar. Revisa tu internet y vuelve a intentar.'); });
+    };
   }
   $('chatsReconectar').addEventListener('click', pintarConexion);
   $('chatsCfg').addEventListener('click', function(){
@@ -503,7 +511,7 @@ export const CHATS_JS = String.raw`
       if(tabActual !== 'chats'){ chatMarca = d.marca; return; }
       if(d.marca !== chatMarca){ if(chatMarca && chatPagina === 1) cargarChats(); chatMarca = d.marca; }
       if(!id || chatId !== id || !d.chat || !chatDatos) return;
-      if(d.chat.ult_id !== chatDatos.ult_id || d.chat.sin_responder !== chatDatos.sin_responder){ abrirChat(id); return; }
+      if(d.chat.ult_id !== chatDatos.ult_id || d.chat.sin_responder !== chatDatos.sin_responder || (d.chat.marca_as || '') !== (chatDatos.marca_as || '')){ abrirChat(id); return; }
       var cambio = false, por = {};
       (d.chat.estados || []).forEach(function(e){ por[e.id] = e; });
       chatDatos.mensajes.forEach(function(m){ var e = por[m.id]; if(e && (e.estado !== m.estado || e.error !== m.error)){ m.estado = e.estado; m.error = e.error; cambio = true; } });

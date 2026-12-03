@@ -1,11 +1,11 @@
 // ============================================================
 //  IMPERIO CRM · Piezas compartidas
 //  El tipo Env, los helpers de base de datos y utilidades que
-//  usan el Worker (index.ts), la Torre (torre.ts), los avisos (avisos.ts)
-//  y los chats de WhatsApp (whatsapp.ts).
+//  usan el Worker (index.ts), la Torre (torre.ts), los avisos (avisos.ts),
+//  los chats de WhatsApp (whatsapp.ts) y tu asistente (asistente.ts).
 // ============================================================
 
-export const VERSION = "1.4.0";
+export const VERSION = "1.5.0";
 
 export interface Env {
   DB: D1Database;
@@ -24,6 +24,10 @@ export interface Env {
   // ---- Chats de WhatsApp (opcional, por YCloud) ----
   YCLOUD_API_KEY?: string; // secreto: la llave de TU cuenta de YCloud
   YCLOUD_API?: string; // solo para pruebas: otra dirección en vez de https://api.ycloud.com/v2
+  // ---- Tu asistente de WhatsApp (opcional, piensa con Claude) ----
+  ANTHROPIC_API_KEY?: string; // secreto: la llave de TU cuenta de Claude (platform.claude.com)
+  ANTHROPIC_API?: string; // solo para pruebas: otra dirección en vez de la de Anthropic
+  AI?: Ai; // Workers AI de Cloudflare: pasa a texto las notas de voz (no necesita llave)
 }
 
 export const json = (data: unknown, status = 200) =>
@@ -371,7 +375,8 @@ export async function adoptarLeadDeWhatsApp(
   if (!a || a.chat) return; // ya tiene un chat con otro número: se dejan separadas
   const temprano = ["nuevo", "curioso", "tibio", "caliente"];
   await env.DB.batch([
-    ...["messages", "events", "ventas", "wa_mensajes", "chats"].map((t) =>
+    env.DB.prepare("DELETE FROM as_chats WHERE lead_id = ?").bind(yaExiste), // vale cómo iba el chat
+    ...["messages", "events", "ventas", "wa_mensajes", "as_chats", "as_preguntas", "chats"].map((t) =>
       env.DB.prepare(`UPDATE ${t} SET lead_id = ? WHERE lead_id = ?`).bind(yaExiste, l.id)),
     env.DB.prepare("UPDATE leads SET status = ?, notes = COALESCE(NULLIF(notes, ''), ?) WHERE id = ?")
       .bind(temprano.includes(a.status) && l.status !== "nuevo" ? l.status : a.status, l.notes, yaExiste),

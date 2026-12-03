@@ -5,9 +5,11 @@
 //  - POST /lead      : captura un lead (desde tu landing, formulario o agenda)
 //  - GET  /lead/:id  : ficha completa de un lead (requiere tu clave)
 //  - /torre          : Torre de Control — el panel visual (torre.ts):
-//                      Hoy · Chats · Resumen · Tablero, la ficha de cada lead, ventas y cobros
+//                      Hoy · Chats · Asistente · Resumen · Tablero, la ficha de cada lead, ventas y cobros
 //  - Avisos a tu correo cuando llega un lead o agenda (avisos.ts)
 //  - POST /webhook/ycloud : tus mensajes de WhatsApp, si lo conectas (whatsapp.ts)
+//  - Tu asistente: responde tus WhatsApp por ti, si lo enciendes (asistente.ts). Cada 5 minutos corre
+//    su reloj (wrangler.jsonc → triggers) para volver a escribirle a quien no contestó.
 //
 //  Las tablas de la base de datos se crean SOLAS la primera vez.
 //  No hay que correr migraciones ni pegar SQL en ningún lado.
@@ -19,6 +21,7 @@ import {
 } from "./crm";
 import { handleTorre, torreAuthorized } from "./torre";
 import { webhookYCloud, RUTA_WEBHOOK } from "./whatsapp";
+import { alEntrar, alLlegarLead, correrAsistente } from "./asistente";
 import { enviarAviso, avisoActivo, suscribirEnLista, type TipoAviso } from "./avisos";
 
 // ---------- Las tablas se crean solas (una vez por arranque) ----------
@@ -26,7 +29,7 @@ let tablasListas: Promise<void> | null = null;
 
 // Cámbialo cuando agregues una tabla o un índice: así se crean en la próxima visita (y no se revisan
 // todas en cada arranque, que gasta consultas del cupo gratis).
-const ESQUEMA = "1.4";
+const ESQUEMA = "1.5";
 
 async function crearTablas(env: Env): Promise<void> {
   try {
@@ -145,6 +148,47 @@ async function crearTablas(env: Env): Promise<void> {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )`
     ),
+    // v1.5: tu asistente. `as_chats` dice cómo va en cada chat (si lo atiende, qué tiene pendiente y cuándo
+    // vuelve a escribir), `as_uso` cuánto hizo y gastó cada día, y `as_preguntas` lo que no supo responder.
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS as_chats (
+        lead_id   INTEGER PRIMARY KEY,
+        modo      TEXT,
+        baja      INTEGER NOT NULL DEFAULT 0,
+        pausa     TEXT,
+        avisar    TEXT,
+        avisar_at TEXT,
+        pendiente TEXT,
+        intentos  INTEGER NOT NULL DEFAULT 0,
+        borrador  TEXT,
+        fallo     TEXT,
+        ancla     TEXT,
+        paso      INTEGER NOT NULL DEFAULT 0,
+        proximo   TEXT,
+        resumen   TEXT,
+        FOREIGN KEY (lead_id) REFERENCES leads(id)
+      )`
+    ),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS as_uso (
+        dia          TEXT PRIMARY KEY,
+        respuestas   INTEGER NOT NULL DEFAULT 0,
+        seguimientos INTEGER NOT NULL DEFAULT 0,
+        primeros     INTEGER NOT NULL DEFAULT 0,
+        pruebas      INTEGER NOT NULL DEFAULT 0,
+        usd          REAL NOT NULL DEFAULT 0
+      )`
+    ),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS as_preguntas (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        lead_id    INTEGER,
+        pregunta   TEXT NOT NULL,
+        origen     TEXT NOT NULL DEFAULT 'chat',
+        estado     TEXT NOT NULL DEFAULT 'pendiente',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`
+    ),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_lead ON messages(lead_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_events_lead   ON events(lead_id)`),
     // v1.3: con muchos eventos, buscar "el último resultado de este lead" o "lo de hoy" sin
@@ -168,12 +212,35 @@ async function crearTablas(env: Env): Promise<void> {
     env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_externo ON wa_mensajes(externo)   WHERE externo IS NOT NULL`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_msg        ON wa_mensajes(message_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_lead       ON wa_mensajes(lead_id)`),
+    // v1.5: cuántos mensajes le ha mandado el asistente a cada persona.
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_asis       ON wa_mensajes(lead_id, created_at) WHERE via = 'asistente'`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_wa_ign_bsuid  ON wa_ignorados(bsuid) WHERE bsuid IS NOT NULL`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_as_pend   ON as_chats(pendiente) WHERE pendiente IS NOT NULL`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_as_prox   ON as_chats(proximo)   WHERE proximo IS NOT NULL`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_as_avisar ON as_chats(avisar_at) WHERE avisar IS NOT NULL`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_as_preg   ON as_preguntas(created_at) WHERE estado = 'pendiente'`),
     env.DB.prepare(`INSERT INTO config (key, value) VALUES ('esquema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(ESQUEMA),
   ]);
 }
 
+// Primera vez que arranca: crea sus tablas. Si algo falla, reintenta en la próxima visita.
+async function tablas(env: Env): Promise<void> {
+  if (!tablasListas) tablasListas = crearTablas(env);
+  try {
+    await tablasListas;
+  } catch (e) {
+    tablasListas = null;
+    throw e;
+  }
+}
+
 export default {
+  // El reloj de tu asistente: cada 5 minutos.
+  async scheduled(_reloj: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await tablas(env);
+    await correrAsistente(env);
+  },
+
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
@@ -189,14 +256,7 @@ export default {
     }
 
     try {
-      // Primera vez que arranca: crea sus tablas. Si algo falla, reintenta en la próxima visita.
-      if (!tablasListas) tablasListas = crearTablas(env);
-      try {
-        await tablasListas;
-      } catch (e) {
-        tablasListas = null;
-        throw e;
-      }
+      await tablas(env);
 
       if (pathname === "/" && request.method === "GET") {
         return new Response(paginaInicio(env), {
@@ -209,12 +269,12 @@ export default {
 
       // ---- Torre de Control (el panel visual) ----
       if (pathname === "/torre" || pathname.startsWith("/torre/")) {
-        return await handleTorre(request, env, pathname);
+        return await handleTorre(request, env, ctx, pathname);
       }
 
       // ---- Tus mensajes de WhatsApp (los entrega YCloud) ----
       if (pathname === RUTA_WEBHOOK && request.method === "POST") {
-        return await webhookYCloud(request, env);
+        return await webhookYCloud(request, env, (e) => ctx.waitUntil(alEntrar(env, e).catch((err) => console.error("Asistente:", err))));
       }
 
       // ---- Captura de leads ----
@@ -297,6 +357,7 @@ async function handleLeadCapture(request: Request, env: Env, ctx: ExecutionConte
     ctx.waitUntil(enviarAviso(env, lead.id, aviso, torreUrl).catch((e) => console.error("Aviso:", e)));
   }
   if (email) ctx.waitUntil(suscribirEnLista(env, email));
+  if (!previo) ctx.waitUntil(alLlegarLead(env, lead.id).catch((e) => console.error("Asistente:", e)));
 
   return json({ ok: true, lead_id: lead.id });
 }
